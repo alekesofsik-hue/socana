@@ -25,6 +25,45 @@ class RiskLevel(str, Enum):
     INFO = "INFO"
 
 
+class ContainmentStatus(str, Enum):
+    """What Kaspersky actually did with the detected object."""
+
+    BLOCKED = "BLOCKED"
+    REMOVED = "REMOVED"
+    ACTIVE = "ACTIVE"
+    UNKNOWN = "UNKNOWN"
+
+
+class ThreatConfidence(str, Enum):
+    """Confidence that the object is malicious, not its execution state."""
+
+    CONFIRMED = "CONFIRMED"
+    LIKELY = "LIKELY"
+    SUSPICIOUS = "SUSPICIOUS"
+    UNKNOWN = "UNKNOWN"
+
+
+class ResponsePriority(str, Enum):
+    """Operational response target. P1 is the most urgent."""
+
+    P1 = "P1"
+    P2 = "P2"
+    P3 = "P3"
+    P4 = "P4"
+
+
+class IncidentCategory(str, Enum):
+    """Operational family of a Kaspersky event."""
+
+    MALWARE = "MALWARE"
+    PUA_ADWARE = "PUA_ADWARE"
+    WEB_BLOCK = "WEB_BLOCK"
+    PROTECTION_DISABLED = "PROTECTION_DISABLED"
+    PRODUCT_MISCONFIGURATION = "PRODUCT_MISCONFIGURATION"
+    DEVICE_HEALTH = "DEVICE_HEALTH"
+    UNKNOWN = "UNKNOWN"
+
+
 class KasperskyEvent(BaseModel):
     vendor_severity: str | None = None
     device: str | None = None
@@ -78,6 +117,29 @@ class KasperskyEvent(BaseModel):
         data = "|".join(parts).encode("utf-8", errors="ignore")
         return hashlib.sha256(data).hexdigest()
 
+    def incident_fingerprint(self) -> str:
+        """
+        Stable key for one object lifecycle.
+
+        Unlike fingerprint(), this key intentionally ignores result and event_type,
+        so "Обнаружено" -> "Удалено/Запрещено" can be correlated. For control
+        events without an object/hash, event_type remains part of the key.
+        """
+        device = (self.device or "").strip().lower()
+        detection = (self.detection_name or "").strip().lower()
+        object_path = (self.object_path or "").strip().lower()
+        sha256 = (self.sha256 or "").strip().lower()
+        process = (self.process_name or "").strip().lower()
+        event_type = (self.event_type or "").strip().lower()
+
+        has_object_identity = bool(detection or object_path or sha256)
+        if has_object_identity:
+            parts = ["incident-v1", device, detection, object_path, sha256]
+        else:
+            parts = ["incident-v1", device, event_type, process]
+        data = "|".join(parts).encode("utf-8", errors="ignore")
+        return hashlib.sha256(data).hexdigest()
+
 
 class ParsedEmail(BaseModel):
     uid: str
@@ -96,8 +158,25 @@ class EnrichedEvent(BaseModel):
     risk_reason: str | None = None
 
 
+class IncidentAssessment(BaseModel):
+    """Deterministic decision used to render the primary alert."""
+
+    category: IncidentCategory
+    status: ContainmentStatus
+    confidence: ThreatConfidence
+    priority: ResponsePriority
+    risk_level: RiskLevel
+    headline: str
+    facts: list[str] = Field(default_factory=list)
+    actions: list[str] = Field(default_factory=list)
+    virustotal_summary: str | None = None
+
+
 class DispatchMessage(BaseModel):
     text: str
     email_id: int
     risk_level: RiskLevel
+    priority: ResponsePriority = ResponsePriority.P4
+    is_html: bool = False
+    ai_used: bool = False
 

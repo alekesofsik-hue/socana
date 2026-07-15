@@ -789,10 +789,13 @@ async def send_dispatch(
     *,
     include_details_button: bool = True,
 ) -> tuple[str, int]:
-    # Use HTML to avoid Markdown escaping issues (paths/underscores/backslashes/etc).
-    # Wrap content in <pre> to keep monospace formatting for paths and hashes.
-    body = html.escape(msg.text)
-    text = f"{_icon(msg.risk_level)}\n<pre>{body}</pre>"
+    if msg.is_html:
+        # Product alerts are rendered and escaped field-by-field in tasks.py.
+        text = msg.text
+    else:
+        # Backward-compatible safe rendering for legacy/plain fallback messages.
+        body = html.escape(msg.text)
+        text = f"{_icon(msg.risk_level)}\n<pre>{body}</pre>"
     kb = _details_kb(msg.email_id) if include_details_button else None
     m = await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
     return text, m.message_id

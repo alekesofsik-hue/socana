@@ -11,7 +11,8 @@
 - Telegram (aiogram 3.x):
   - `/assets` — список хостов + классификация (SERVER/WORKSTATION) + удаление
   - кнопка **«Подробности»** → вывод raw-текста письма из БД
-- CrewAI (опционально): 3 агента (Analyst / Researcher / Dispatcher) + фоллбек на правила при `ENABLE_LLM=false`
+- Детерминированный decision engine: статус обработки, уверенность, приоритет P1–P4 и конкретные действия
+- CrewAI сохранён как исследовательский слой, но не управляет первичным Telegram-алертом
 
 ## Быстрый старт
 
@@ -37,7 +38,19 @@ python main.py run
 python main.py run-once
 python main.py get-updates
 python main.py imap-debug --sample 10
+python main.py preview-alerts --limit 50
 python main.py reset-db --yes
+```
+
+`preview-alerts` — безопасный read-only просмотр того, как текущий decision engine
+сформатирует исторические события. Команда не читает IMAP, не вызывает внешние API,
+не меняет дедупликацию и ничего не отправляет в Telegram.
+
+Фильтрация по категории:
+
+```bash
+python main.py preview-alerts --limit 100 --category MALWARE
+python main.py preview-alerts --limit 100 --category PROTECTION_DISABLED
 ```
 
 ## Установка как системный сервис (systemd) — Вариант 1
@@ -175,9 +188,15 @@ python main.py run
 
 ### Dedup / Anti-spam (строки 17–19 в `env.example`)
 
-SOCANA считает fingerprint (SHA256) от связки полей события:  
-`device + event_type + detection_name + object_path + result`  
-и использует его, чтобы не спамить в Telegram повторяющимися письмами.
+Для Telegram SOCANA считает lifecycle fingerprint:
+`device + detection_name + object_path + sha256`.
+`event_type` и `result` намеренно не входят в ключ — благодаря этому письма
+`Обнаружено → Запрещено/Удалено` связываются с одним объектом.
+
+- Если финальное состояние пришло в том же IMAP poll, промежуточное уведомление не отправляется.
+- Повтор одинакового состояния подавляется.
+- Переход к `BLOCKED/REMOVED` или повторное ухудшение до `ACTIVE` отправляется сразу.
+- Все исходные события независимо от отправки сохраняются в SQLite.
 
 - **ANTI_SPAM_WINDOW_SECONDS**: “окно” дедупликации в секундах (по умолчанию `600` = 10 минут).
   - Если в течение окна приходит событие с тем же fingerprint, оно считается повтором и **не отправляется** в Telegram.
@@ -240,14 +259,16 @@ SOCANA считает fingerprint (SHA256) от связки полей собы
 
 ### AI (строки 21–24 в `env.example`)
 
-- **ENABLE_LLM**: включить CrewAI-обработку.
-  - `false` (рекомендуется для начала): **rules-first** — сервис формирует базовый summary без LLM.
-  - `true`: после rules/enrich SOCANA прогоняет событие через CrewAI (Analyst/Researcher/Dispatcher).
-  - Важно: если `true`, но LLM недоступен/ошибка сети — система не должна падать (см. retry/exception handling в `soc_core/app.py`).
+Первичный Telegram-алерт всегда формируется детерминированно в `soc_core/tasks.py`.
+LLM не может назначить статус, приоритет или обязательные действия. Это защищает от
+неподтверждённых утверждений вроде «идёт эксфильтрация» по одному имени детекта.
 
-- **OPENAI_API_KEY**: ключ LLM-провайдера (используется CrewAI через выбранную конфигурацию LLM).
-  - Если `ENABLE_LLM=false`, ключ не требуется.
-  - Если `ENABLE_LLM=true` и ключ пустой — CrewAI, скорее всего, не сможет работать.
+- **ENABLE_LLM**: зарезервирован для отдельного investigation-потока CrewAI.
+  - В текущей версии значение не меняет текст первичного алерта.
+  - Рекомендуемое значение: `false`.
+
+- **OPENAI_API_KEY**: ключ LLM-провайдера для CrewAI investigation-потока.
+  - Для первичных уведомлений не требуется.
 
 - **OPENAI_MODEL**: модель для LLM (пример: `gpt-4o-mini`).
   - Используется как строковый идентификатор при создании CrewAI агентов.
@@ -307,6 +328,29 @@ tasks:
   - **Где взять ключ**: в кабинете найди API Keys и создай/скопируй ключ.
   - **Как проверить**: в кабинете Tavily обычно есть usage/квоты. В SOCANA запросы идут на `https://api.tavily.com/search` (см. `soc_core/tools.py`).
   - **Куда вставить**: в `.env` → `TAVILY_API_KEY=...`
+
+### VirusTotal (опционально)
+
+- **VIRUSTOTAL_API_KEY**: ключ VirusTotal v3 API.
+  - При наличии ключа SOCANA автоматически проверяет SHA256 каждого события в VirusTotal
+    и передаёт проверенный результат в deterministic decision engine.
+  - Используются: количество детектов, дата первой публикации, классификация
+    (например `trojan.generic`) и имя файла по базе VT.
+  - Работает при **любом** уровне риска, если в событии есть `sha256`.
+  - Если ключ пустой — VT-обогащение пропускается без ошибок, система работает как раньше.
+  - **Где зарегистрироваться**: `https://www.virustotal.com/`
+  - **Где взять ключ**: Settings → API Key (после входа в аккаунт).
+  - **Лимиты бесплатного плана**: 4 запроса/мин, 500 запросов/день.
+    Достаточно для большинства инстансов при `IMAP_POLL_INTERVAL_SECONDS=60`.
+  - **Куда вставить**: в `.env` → `VIRUSTOTAL_API_KEY=...`
+
+- **VIRUSTOTAL_CACHE_TTL_HOURS**: срок хранения успешного ответа в SQLite (по умолчанию 24 часа).
+- **VIRUSTOTAL_NEGATIVE_CACHE_TTL_MINUTES**: срок хранения ответа `hash not found` (по умолчанию 60 минут).
+
+Кеш хранится в универсальной таблице `reputation_cache`. Повтор одного SHA256 не расходует
+квоту API до истечения TTL. В журнал пишутся источник (`cache`/`api`), HTTP 429, ошибки,
+время запроса и срок жизни кеша — API-ключ в лог не попадает. После HTTP 429 включается
+минутный backoff: новые обращения временно пропускаются, но кеш продолжает работать.
 
 #### Мини-чеклист тестового запуска
 

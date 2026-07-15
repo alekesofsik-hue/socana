@@ -108,6 +108,68 @@ async def cmd_imap_debug(sample: int) -> int:
     return 0
 
 
+async def cmd_preview_alerts(limit: int, category: str | None) -> int:
+    """
+    Render historical events with the current decision engine.
+
+    This command is read-only: it does not fetch mail, call external APIs,
+    update dedup state, or send anything to Telegram.
+    """
+    import html
+    import re
+    from collections import defaultdict
+
+    from soc_core.database import Database
+    from soc_core.tasks import (
+        build_incident_assessment,
+        enrich_with_rules,
+        format_product_alert_html,
+    )
+
+    env = _load_dotenv_near_script()
+    sqlite_path = (env.get("SQLITE_PATH") or "socana.sqlite3").strip()
+    db = Database(sqlite_path)
+    wanted_category = category.strip().upper() if category else None
+
+    try:
+        rows = await db.list_recent_events_for_preview(limit=limit)
+        grouped: dict[str, list[tuple[int, str]]] = defaultdict(list)
+
+        for email_id, event in rows:
+            asset_type = await db.get_asset_type(event.device)
+            enriched = enrich_with_rules(event, asset_type)
+            assessment = build_incident_assessment(enriched, repeats=1)
+            category_name = assessment.category.value
+            if wanted_category and category_name != wanted_category:
+                continue
+
+            rendered = format_product_alert_html(assessment, event)
+            plain = html.unescape(re.sub(r"<[^>]+>", "", rendered))
+            grouped[category_name].append((email_id, plain))
+
+        total = sum(len(items) for items in grouped.values())
+        print("=== SOCANA ALERT PREVIEW (READ-ONLY) ===")
+        print(f"database={sqlite_path}")
+        print(f"loaded={len(rows)} shown={total} category={wanted_category or 'ALL'}")
+        print("No Telegram messages were sent. No external APIs were called.")
+
+        if not grouped:
+            print("\nNo matching events.")
+            return 0
+
+        for category_name in sorted(grouped):
+            items = grouped[category_name]
+            print(f"\n\n{'=' * 72}")
+            print(f"{category_name} ({len(items)})")
+            print("=" * 72)
+            for email_id, text in items:
+                print(f"\n--- email_id={email_id} ---")
+                print(text)
+        return 0
+    finally:
+        await db.engine.dispose()
+
+
 def cmd_reset_db(yes: bool) -> int:
     """
     Deletes SQLite DB file (SQLITE_PATH) to reset emails/events/dedup/assets.
@@ -146,6 +208,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_imap = sub.add_parser("imap-debug", help="Debug IMAP: counts and sample headers")
     p_imap.add_argument("--sample", type=int, default=10, help="How many latest messages to sample (default: 10)")
 
+    p_preview = sub.add_parser(
+        "preview-alerts",
+        help="Render historical alerts locally without Telegram or external API calls",
+    )
+    p_preview.add_argument("--limit", type=int, default=50, help="How many recent events to preview (1-500)")
+    p_preview.add_argument(
+        "--category",
+        choices=[
+            "MALWARE",
+            "PUA_ADWARE",
+            "WEB_BLOCK",
+            "PROTECTION_DISABLED",
+            "PRODUCT_MISCONFIGURATION",
+            "DEVICE_HEALTH",
+            "UNKNOWN",
+        ],
+        help="Show only one incident category",
+    )
+
     p_reset = sub.add_parser("reset-db", help="Delete SQLite DB (SQLITE_PATH) to reset SOCANA state")
     p_reset.add_argument("--yes", action="store_true", help="Confirm deletion (required)")
 
@@ -160,6 +241,16 @@ def main() -> None:
 
     if args.cmd == "imap-debug":
         raise SystemExit(asyncio.run(cmd_imap_debug(sample=args.sample)))
+
+    if args.cmd == "preview-alerts":
+        raise SystemExit(
+            asyncio.run(
+                cmd_preview_alerts(
+                    limit=getattr(args, "limit", 50),
+                    category=getattr(args, "category", None),
+                )
+            )
+        )
 
     if args.cmd == "reset-db":
         raise SystemExit(cmd_reset_db(yes=getattr(args, "yes", False)))

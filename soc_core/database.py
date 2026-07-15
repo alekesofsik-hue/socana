@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, select
@@ -85,6 +86,17 @@ class DedupORM(Base):
     count: Mapped[int] = mapped_column(Integer)
     last_alert_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_email_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class ReputationCacheORM(Base):
+    __tablename__ = "reputation_cache"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    indicator: Mapped[str] = mapped_column(String(255), primary_key=True)
+    result_json: Mapped[str] = mapped_column(Text)
+    fetched_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class TelegramMessageORM(Base):
@@ -139,6 +151,12 @@ class Database:
                     {"t": AssetType.UNCLASSIFIED.value},
                 )
             except Exception:
+                pass
+            # 3) Lifecycle-aware dedup state (old databases do not have this column).
+            try:
+                await conn.exec_driver_sql("ALTER TABLE dedup ADD COLUMN last_status VARCHAR(32)")
+            except Exception:
+                # Expected on fresh/current databases where the column already exists.
                 pass
 
     # ===== Assets =====
@@ -551,6 +569,44 @@ class Database:
             await s.refresh(obj)
             return obj.id
 
+    async def list_recent_events_for_preview(self, *, limit: int = 50) -> list[tuple[int, KasperskyEvent]]:
+        """
+        Read-only event history for local alert previews.
+
+        Returns [(email_id, event)] newest first. It deliberately does not expose
+        raw email text and does not mutate delivery/dedup state.
+        """
+        safe_limit = max(1, min(int(limit), 500))
+        async with self.Session() as s:
+            rows = (
+                await s.execute(
+                    select(EventORM)
+                    .order_by(EventORM.id.desc())
+                    .limit(safe_limit)
+                )
+            ).scalars().all()
+
+        out: list[tuple[int, KasperskyEvent]] = []
+        for row in rows:
+            out.append(
+                (
+                    row.email_id,
+                    KasperskyEvent(
+                        vendor_severity=row.vendor_severity,
+                        device=row.device,
+                        event_type=row.event_type,
+                        detection_name=row.detection_name,
+                        object_path=row.object_path,
+                        process_name=row.process_name,
+                        sha256=row.sha256,
+                        user=row.user,
+                        result=row.result,
+                        event_time=row.event_time_utc,
+                    ),
+                )
+            )
+        return out
+
     async def recent_devices_for_detection(
         self, *, detection_name: str | None, since_utc: datetime, limit: int = 50
     ) -> list[str]:
@@ -586,6 +642,73 @@ class Database:
             obj = await s.get(EmailORM, email_id)
             return obj.raw_text if obj else None
 
+    # ===== External reputation cache =====
+    async def get_reputation_cache(
+        self,
+        *,
+        provider: str,
+        indicator: str,
+        now_utc: datetime,
+    ) -> dict | None:
+        provider_key = provider.strip().lower()
+        indicator_key = indicator.strip().lower()
+        if not provider_key or not indicator_key:
+            return None
+        async with self.Session() as s:
+            obj = await s.scalar(
+                select(ReputationCacheORM)
+                .where(ReputationCacheORM.provider == provider_key)
+                .where(ReputationCacheORM.indicator == indicator_key)
+            )
+            if not obj:
+                return None
+            expires = obj.expires_at_utc
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=UTC)
+            if expires <= now_utc:
+                return None
+            try:
+                value = json.loads(obj.result_json)
+            except Exception:
+                return None
+            return value if isinstance(value, dict) else None
+
+    async def upsert_reputation_cache(
+        self,
+        *,
+        provider: str,
+        indicator: str,
+        result: dict,
+        fetched_at_utc: datetime,
+        expires_at_utc: datetime,
+    ) -> None:
+        provider_key = provider.strip().lower()
+        indicator_key = indicator.strip().lower()
+        if not provider_key or not indicator_key:
+            return
+        payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        async with self.Session() as s:
+            obj = await s.scalar(
+                select(ReputationCacheORM)
+                .where(ReputationCacheORM.provider == provider_key)
+                .where(ReputationCacheORM.indicator == indicator_key)
+            )
+            if obj:
+                obj.result_json = payload
+                obj.fetched_at_utc = fetched_at_utc
+                obj.expires_at_utc = expires_at_utc
+            else:
+                s.add(
+                    ReputationCacheORM(
+                        provider=provider_key,
+                        indicator=indicator_key,
+                        result_json=payload,
+                        fetched_at_utc=fetched_at_utc,
+                        expires_at_utc=expires_at_utc,
+                    )
+                )
+            await s.commit()
+
     # ===== Dedup =====
     async def should_send_alert(
         self,
@@ -594,6 +717,7 @@ class Database:
         window_seconds: int,
         repeat_threshold: int,
         email_id: int,
+        status: str,
     ) -> tuple[bool, int]:
         """
         Returns (send_alert, current_count).
@@ -601,7 +725,11 @@ class Database:
         Spec:
         - Если повтор в окне window_seconds: инкрементировать счетчик, не слать новый алерт
           до превышения repeat_threshold.
+        - Значимый lifecycle transition (UNKNOWN/ACTIVE -> BLOCKED/REMOVED,
+          UNKNOWN/BLOCKED/REMOVED -> ACTIVE) отправляется сразу.
         """
+        current_status = (status or "UNKNOWN").strip().upper()
+        terminal_statuses = {"BLOCKED", "REMOVED"}
         async with self.Session() as s:
             row = await s.get(DedupORM, fingerprint)
             if row is None:
@@ -613,6 +741,7 @@ class Database:
                         count=1,
                         last_alert_at_utc=now_utc,
                         last_email_id=email_id,
+                        last_status=current_status,
                     )
                 )
                 await s.commit()
@@ -635,7 +764,18 @@ class Database:
             row.last_email_id = email_id
 
             send = False
-            if not within:
+            previous_status = (row.last_status or "").strip().upper()
+            lifecycle_transition = False
+            if previous_status and previous_status != current_status:
+                if current_status in terminal_statuses and previous_status not in terminal_statuses:
+                    lifecycle_transition = True
+                elif current_status == "ACTIVE" and previous_status != "ACTIVE":
+                    lifecycle_transition = True
+
+            if lifecycle_transition:
+                row.last_alert_at_utc = now_utc
+                send = True
+            elif not within:
                 # окно истекло — считаем это новым алертом
                 row.last_alert_at_utc = now_utc
                 send = True
@@ -646,6 +786,13 @@ class Database:
                 # превышен порог в окне — шлем "бёрст" сообщение, но не чаще окна
                 row.last_alert_at_utc = now_utc
                 send = True
+
+            # Do not regress a known terminal/active state back to UNKNOWN.
+            if not (
+                current_status == "UNKNOWN"
+                and previous_status in terminal_statuses.union({"ACTIVE"})
+            ):
+                row.last_status = current_status
 
             await s.commit()
             return send, row.count

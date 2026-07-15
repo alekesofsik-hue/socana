@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     # Tools
     serper_api_key: str | None = Field(default=None, alias="SERPER_API_KEY")
     tavily_api_key: str | None = Field(default=None, alias="TAVILY_API_KEY")
+    virustotal_api_key: str | None = Field(default=None, alias="VIRUSTOTAL_API_KEY")
+    virustotal_cache_ttl_hours: int = Field(default=24, alias="VIRUSTOTAL_CACHE_TTL_HOURS")
+    virustotal_negative_cache_ttl_minutes: int = Field(
+        default=60,
+        alias="VIRUSTOTAL_NEGATIVE_CACHE_TTL_MINUTES",
+    )
 
     # Logging
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
@@ -114,6 +120,18 @@ class Settings(BaseSettings):
         except Exception:
             return 60
         return max(iv, 5)
+
+    @field_validator(
+        "virustotal_cache_ttl_hours",
+        "virustotal_negative_cache_ttl_minutes",
+        mode="before",
+    )
+    @classmethod
+    def _positive_cache_ttl(cls, v, info):
+        try:
+            return max(int(v), 1)
+        except Exception:
+            return 60 if info.field_name == "virustotal_negative_cache_ttl_minutes" else 24
 
 
 def load_settings() -> Settings:

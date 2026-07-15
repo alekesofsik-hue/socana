@@ -3,24 +3,28 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 
 from tenacity import retry, stop_after_attempt, wait_exponential
 from aiogram import Bot
 
-from soc_core.agents import run_crewai_analysis
 from soc_core.bot import build_bot, send_dispatch
 from soc_core.config import Settings
 from soc_core.database import Database
 from soc_core.imap_client import ImapClient
 from soc_core.parser import KasperskyEmailParser
-from soc_core.prompts import load_prompts
-from soc_core.tools import WebTools
-from soc_core.tasks import build_dispatch_message
+from soc_core.tools import ExternalApiError, ExternalApiRateLimitError, WebTools
+from soc_core.tasks import (
+    build_dispatch_message,
+    find_superseded_lifecycle_indexes,
+    normalize_containment_status,
+)
 
 
 logger = logging.getLogger("socana")
 
 _RISK_RANK = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+_virustotal_backoff_until: datetime | None = None
 
 
 def _dedup_ints(xs: list[int]) -> list[int]:
@@ -36,6 +40,92 @@ def _dedup_ints(xs: list[int]) -> list[int]:
         seen.add(ix)
         out.append(ix)
     return out
+
+
+async def _get_virustotal_evidence(
+    settings: Settings,
+    db: Database,
+    web: WebTools,
+    sha256: str | None,
+) -> dict | None:
+    global _virustotal_backoff_until
+
+    if not sha256 or not settings.virustotal_api_key:
+        return None
+
+    sha = sha256.strip().lower()
+    now = datetime.now(tz=UTC)
+    cached = await db.get_reputation_cache(
+        provider="virustotal",
+        indicator=sha,
+        now_utc=now,
+    )
+    if cached is not None:
+        logger.info(
+            "Enrichment: provider=virustotal source=cache indicator=%s status=%s",
+            sha[:12] + "...",
+            cached.get("lookup_status", "ok"),
+        )
+        return cached
+
+    if _virustotal_backoff_until and now < _virustotal_backoff_until:
+        logger.info(
+            "Enrichment: provider=virustotal source=api indicator=%s status=backoff until=%s",
+            sha[:12] + "...",
+            _virustotal_backoff_until.isoformat(),
+        )
+        return None
+
+    started = monotonic()
+    try:
+        result = await asyncio.to_thread(web.virustotal_hash_lookup, sha)
+    except ExternalApiRateLimitError:
+        _virustotal_backoff_until = now + timedelta(minutes=1)
+        logger.warning(
+            "Enrichment: provider=virustotal source=api indicator=%s status=rate_limited elapsed_ms=%d backoff_until=%s",
+            sha[:12] + "...",
+            int((monotonic() - started) * 1000),
+            _virustotal_backoff_until.isoformat(),
+        )
+        return None
+    except ExternalApiError as exc:
+        logger.warning(
+            "Enrichment: provider=virustotal source=api indicator=%s status=error elapsed_ms=%d error=%s",
+            sha[:12] + "...",
+            int((monotonic() - started) * 1000),
+            type(exc).__name__,
+        )
+        return None
+    except Exception:
+        logger.exception(
+            "Enrichment: provider=virustotal source=api indicator=%s status=unexpected_error",
+            sha[:12] + "...",
+        )
+        return None
+
+    if result is None:
+        return None
+
+    lookup_status = result.get("lookup_status", "ok")
+    if lookup_status == "not_found":
+        ttl = timedelta(minutes=settings.virustotal_negative_cache_ttl_minutes)
+    else:
+        ttl = timedelta(hours=settings.virustotal_cache_ttl_hours)
+    await db.upsert_reputation_cache(
+        provider="virustotal",
+        indicator=sha,
+        result=result,
+        fetched_at_utc=now,
+        expires_at_utc=now + ttl,
+    )
+    logger.info(
+        "Enrichment: provider=virustotal source=api indicator=%s status=%s elapsed_ms=%d cached_until=%s",
+        sha[:12] + "...",
+        lookup_status,
+        int((monotonic() - started) * 1000),
+        (now + ttl).isoformat(),
+    )
+    return result
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_exponential(min=1, max=30), reraise=True)
@@ -69,10 +159,24 @@ async def _poll_once(
     if not msgs:
         return 0
 
+    parsed_batch = [parser.parse(uid=m.uid, raw_email=m.raw) for m in msgs]
+    superseded_indexes = find_superseded_lifecycle_indexes(
+        [parsed.event for parsed in parsed_batch]
+    )
+    if superseded_indexes:
+        logger.info(
+            "Lifecycle: suppressing %s intermediate alert(s) in current IMAP batch",
+            len(superseded_indexes),
+        )
+    web = WebTools(
+        settings.serper_api_key,
+        settings.tavily_api_key,
+        settings.virustotal_api_key,
+    )
+
     uids_to_mark_seen: list[str] = []
     processed = 0
-    for m in msgs:
-        parsed = parser.parse(uid=m.uid, raw_email=m.raw)
+    for batch_index, parsed in enumerate(parsed_batch):
         logger.debug(
             "Parsed email uid=%s device=%s event_type=%s detection=%s sha256=%s",
             parsed.uid,
@@ -170,20 +274,32 @@ async def _poll_once(
 
         await db.insert_event(email_id=email_id, ev=parsed.event)
 
+        if batch_index in superseded_indexes:
+            logger.info(
+                "Lifecycle: uid=%s suppressed because a later terminal state exists in batch",
+                parsed.uid,
+            )
+            if settings.imap_mark_seen:
+                uids_to_mark_seen.append(parsed.uid)
+            continue
+
         now = datetime.now(tz=UTC)
-        fp = parsed.event.fingerprint()
+        fp = parsed.event.incident_fingerprint()
+        lifecycle_status = normalize_containment_status(parsed.event.result)
         send, repeats = await db.should_send_alert(
             fingerprint=fp,
             now_utc=now,
             window_seconds=settings.anti_spam_window_seconds,
             repeat_threshold=settings.anti_spam_repeat_threshold,
             email_id=email_id,
+            status=lifecycle_status.value,
         )
         logger.info(
-            "Dedup: uid=%s send=%s repeats=%s fingerprint=%s",
+            "Dedup: uid=%s send=%s repeats=%s status=%s incident=%s",
             parsed.uid,
             send,
             repeats,
+            lifecycle_status.value,
             fp[:12] + "...",
         )
         if not send:
@@ -191,95 +307,23 @@ async def _poll_once(
                 uids_to_mark_seen.append(parsed.uid)
             continue
 
-        prompts = load_prompts(settings.prompts_path)
-        web = WebTools(settings.serper_api_key, settings.tavily_api_key)
-
-        async def llm_runner(event, enriched, servers, repeats):
-            # Build extra context: web search + simple correlation hints.
-            extra: list[str] = []
-            sources: list[str] = []
-
-            # Correlation hint: same detection on multiple devices recently.
-            since = datetime.now(tz=UTC) - timedelta(hours=2)
-
-            try:
-                devices = await db.recent_devices_for_detection(detection_name=event.detection_name, since_utc=since)
-                devices = [d for d in devices if d and d != (event.device or "")]
-                if devices:
-                    extra.append(
-                        "Correlation hint: same detection_name seen on other devices recently: "
-                        + ", ".join(devices[:10])
-                    )
-            except Exception:
-                pass
-
-            # Web research for HIGH/CRITICAL only
-            if getattr(enriched.risk_level, "value", "") in ("HIGH", "CRITICAL"):
-                queries = []
-                if event.detection_name:
-                    queries.append(f"{event.detection_name} Kaspersky")
-                    queries.append(f"{event.detection_name} MITRE ATT&CK technique")
-                if event.event_type:
-                    queries.append(f"{event.event_type} MITRE ATT&CK")
-
-                def _fmt_hits(title_key: str, link_key: str, snippet_key: str, hits: list[dict]) -> str:
-                    lines = []
-                    for h in hits[:5]:
-                        title = (h.get(title_key) or "").strip()
-                        link = (h.get(link_key) or "").strip()
-                        snippet = (h.get(snippet_key) or "").strip()
-                        if not title and not link:
-                            continue
-                        lines.append(f"- {title} | {link} | {snippet}".strip())
-                    return "\n".join(lines)
-
-                for q in queries[:3]:
-                    try:
-                        serp = web.serper_search(q, num=5)
-                        if serp:
-                            extra.append("Serper results for: " + q + "\n" + _fmt_hits("title", "link", "snippet", serp))
-                            for h in serp[:3]:
-                                link = (h.get("link") or "").strip()
-                                title = (h.get("title") or "").strip()
-                                if link:
-                                    sources.append(f"- {title} | {link}")
-                    except Exception:
-                        pass
-                    try:
-                        tav = web.tavily_search(q, max_results=5)
-                        if tav:
-                            extra.append("Tavily results for: " + q + "\n" + _fmt_hits("title", "url", "content", tav))
-                            for h in tav[:3]:
-                                link = (h.get("url") or "").strip()
-                                title = (h.get("title") or "").strip()
-                                if link:
-                                    sources.append(f"- {title} | {link}")
-                    except Exception:
-                        pass
-
-            ai_text = await run_crewai_analysis(
-                event=event,
-                enriched=enriched,
-                servers=servers,
-                repeats=repeats,
-                model=settings.openai_model,
-                prompts=prompts,
-                openai_api_key=settings.openai_api_key,
-                extra_context="\n\n".join(extra) if extra else None,
-            )
-            # Make AI enrichment visible even if the model output is terse.
-            header = f"AI: CrewAI enabled | model={settings.openai_model}"
-            if sources:
-                header += "\nSources:\n" + "\n".join(sources[:8])
-            return header + "\n\n" + ai_text
+        # External reputation is collected independently from CrewAI and becomes
+        # verified evidence for the deterministic decision engine.
+        virustotal_result = await _get_virustotal_evidence(
+            settings,
+            db,
+            web,
+            parsed.event.sha256,
+        )
 
         dispatch = await build_dispatch_message(
             db=db,
             email_id=email_id,
             event=parsed.event,
             repeats=repeats,
-            enable_llm=settings.enable_llm,
-            llm_runner=llm_runner if settings.enable_llm else None,
+            enable_llm=False,
+            llm_runner=None,
+            virustotal_result=virustotal_result,
         )
 
         admin_chats = []
@@ -295,11 +339,6 @@ async def _poll_once(
                 send_bot = Bot(token=settings.telegram_bot_token)
                 close_after = True
             try:
-                llm_fallback = None
-                if "LLM fallback:" in dispatch.text:
-                    # keep short token, e.g. "APIConnectionError"
-                    llm_fallback = dispatch.text.split("LLM fallback:", 1)[1].strip().splitlines()[0][:128]
-
                 # 1) Always send to admins (fan-out)
                 admin_sent_any = False
                 for ac in admin_chats:
@@ -315,9 +354,9 @@ async def _poll_once(
                             telegram_message_id=tg_message_id,
                             sent_at_utc=now,
                             risk_level=dispatch.risk_level.value,
-                            ai_enabled=settings.enable_llm,
-                            model_used=settings.openai_model if settings.enable_llm else None,
-                            llm_fallback=llm_fallback,
+                            ai_enabled=dispatch.ai_used,
+                            model_used=settings.openai_model if dispatch.ai_used else None,
+                            llm_fallback=None,
                             text_sent=sent_text,
                         )
                     except Exception:
@@ -356,9 +395,9 @@ async def _poll_once(
                             telegram_message_id=tg_message_id,
                             sent_at_utc=now,
                             risk_level=dispatch.risk_level.value,
-                            ai_enabled=settings.enable_llm,
-                            model_used=settings.openai_model if settings.enable_llm else None,
-                            llm_fallback=llm_fallback,
+                            ai_enabled=dispatch.ai_used,
+                            model_used=settings.openai_model if dispatch.ai_used else None,
+                            llm_fallback=None,
                             text_sent=sent_text,
                         )
                     except Exception:
