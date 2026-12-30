@@ -234,15 +234,12 @@ def classify_incident_category(event: KasperskyEvent) -> IncidentCategory:
     return IncidentCategory.UNKNOWN
 
 
-def _threat_confidence(event: KasperskyEvent, virustotal_result: dict | None) -> ThreatConfidence:
-    if virustotal_result:
-        malicious = int(virustotal_result.get("malicious") or 0)
-        suspicious = int(virustotal_result.get("suspicious") or 0)
-        total = int(virustotal_result.get("total") or 0)
-        ratio = malicious / total if total else 0.0
-        if malicious >= 10 or ratio >= 0.20:
+def _threat_confidence(event: KasperskyEvent, reputation_result: dict | None) -> ThreatConfidence:
+    if reputation_result and reputation_result.get("lookup_status") == "ok":
+        zone = str(reputation_result.get("zone") or "").strip().lower()
+        if zone == "red":
             return ThreatConfidence.CONFIRMED
-        if malicious >= 3 or suspicious >= 3 or ratio >= 0.05:
+        if zone == "yellow":
             return ThreatConfidence.LIKELY
     if event.detection_name:
         return ThreatConfidence.SUSPICIOUS
@@ -273,20 +270,23 @@ def _response_priority(
     return ResponsePriority.P4
 
 
-def _vt_summary(virustotal_result: dict | None) -> str | None:
-    if not virustotal_result:
+def _reputation_summary(reputation_result: dict | None) -> str | None:
+    if not reputation_result:
         return None
-    malicious = int(virustotal_result.get("malicious") or 0)
-    suspicious = int(virustotal_result.get("suspicious") or 0)
-    total = int(virustotal_result.get("total") or 0)
-    if total <= 0:
-        return None
-    summary = f"{malicious}/{total} движков считают объект вредоносным"
-    if suspicious:
-        summary += f", ещё {suspicious} — подозрительным"
-    classification = virustotal_result.get("classification")
-    if classification:
-        summary += f" ({classification})"
+    if reputation_result.get("lookup_status") == "not_found":
+        return "нет данных по этому хешу"
+    zone = str(reputation_result.get("zone") or "").strip().lower()
+    names = reputation_result.get("detection_names") or []
+    if zone == "red":
+        summary = "вредоносный объект"
+    elif zone == "yellow":
+        summary = "нежелательное ПО"
+    elif zone == "green":
+        return "угроз не обнаружено"
+    else:
+        return "нет данных по этому хешу"
+    if names:
+        summary += f" ({names[0]})"
     return summary
 
 
@@ -294,13 +294,13 @@ def build_incident_assessment(
     enriched: EnrichedEvent,
     *,
     repeats: int,
-    virustotal_result: dict | None = None,
+    reputation_result: dict | None = None,
 ) -> IncidentAssessment:
     """Build the primary incident decision from verified fields only."""
     event = enriched.event
     category = classify_incident_category(event)
     status = normalize_containment_status(event.result)
-    confidence = _threat_confidence(event, virustotal_result)
+    confidence = _threat_confidence(event, reputation_result)
     priority = _response_priority(
         category=category,
         status=status,
@@ -308,7 +308,7 @@ def build_incident_assessment(
         confidence=confidence,
         repeats=repeats,
     )
-    vt_summary = _vt_summary(virustotal_result)
+    rep_summary = _reputation_summary(reputation_result)
 
     event_name = (event.event_type or "Событие безопасности").strip()
     detection = (event.detection_name or "").strip()
@@ -325,8 +325,8 @@ def build_incident_assessment(
         facts.append("Kaspersky сообщил о критическом состоянии устройства")
     else:
         facts.append("Kaspersky не указал однозначный результат обработки события")
-    if vt_summary:
-        facts.append(f"VirusTotal: {vt_summary}")
+    if rep_summary:
+        facts.append(f"Kaspersky OpenTIP: {rep_summary}")
     if enriched.asset_type:
         facts.append(f"Тип узла: {enriched.asset_type.value}")
     if repeats > 1:
@@ -403,7 +403,7 @@ def build_incident_assessment(
         headline=headline,
         facts=facts,
         actions=actions,
-        virustotal_summary=vt_summary,
+        reputation_summary=rep_summary,
     )
 
 
@@ -490,14 +490,14 @@ async def build_dispatch_message(
     email_id: int,
     event: KasperskyEvent,
     repeats: int,
-    virustotal_result: dict | None = None,
+    reputation_result: dict | None = None,
 ) -> DispatchMessage:
     asset_type = await db.get_asset_type(org.id, event.device)
     enriched = enrich_with_rules(event, asset_type)
     assessment = build_incident_assessment(
         enriched,
         repeats=repeats,
-        virustotal_result=virustotal_result,
+        reputation_result=reputation_result,
     )
     logger.info(
         "Decision: org=%s email_id=%s device=%s category=%s status=%s confidence=%s priority=%s risk=%s",

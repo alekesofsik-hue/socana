@@ -125,17 +125,15 @@ class IncidentAssessmentTests(unittest.TestCase):
             risk_reason="Critical Asset Involved",
         )
 
-    def test_unknown_status_with_strong_vt_is_p2_not_active(self) -> None:
+    def test_unknown_status_with_red_zone_is_p2_not_active(self) -> None:
         enriched = self._enriched("Обнаружен вредоносный объект")
         assessment = build_incident_assessment(
             enriched,
             repeats=1,
-            virustotal_result={
-                "malicious": 48,
-                "suspicious": 2,
-                "undetected": 20,
-                "total": 70,
-                "classification": "trojan.generic",
+            reputation_result={
+                "lookup_status": "ok",
+                "zone": "Red",
+                "detection_names": ["Trojan.Win32.Agent"],
             },
         )
 
@@ -149,7 +147,7 @@ class IncidentAssessmentTests(unittest.TestCase):
         assessment = build_incident_assessment(
             self._enriched("Объект заблокирован"),
             repeats=1,
-            virustotal_result={"malicious": 48, "total": 70},
+            reputation_result={"lookup_status": "ok", "zone": "Red"},
         )
 
         self.assertEqual(assessment.status, ContainmentStatus.BLOCKED)

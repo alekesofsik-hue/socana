@@ -2,12 +2,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import html
-import re
 from datetime import UTC, datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message as TgMessage
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    Message as TgMessage,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 
 from soc_core.config import OrgSettings
 from soc_core.database import Database
@@ -15,17 +24,38 @@ from soc_core.models import AssetType, DispatchMessage, RiskLevel
 
 
 DETAILS_CB_PREFIX = "details:"
+WORK_CB_PREFIX = "work:"
 ASSET_CB_PREFIX = "asset:"
 ASSET_PAGE_SIZE = 10
 ASSET_HISTORY_PAGE_SIZE = 10
 
+# Сентинел футера статуса обработки: по нему находим и заменяем старую отметку.
+_WORK_STATE_SENTINEL = "\n\n📌 <b>Статус:</b> "
 
-def _details_kb(email_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="Подробности", callback_data=f"{DETAILS_CB_PREFIX}{email_id}")]
+
+def strip_work_state(text: str) -> str:
+    idx = text.find(_WORK_STATE_SENTINEL)
+    return text[:idx] if idx != -1 else text
+
+
+def work_state_footer(state: str, user_name: str, when_utc: datetime) -> str:
+    label = "🛠 В работу" if state == "IN_PROGRESS" else "✅ Закрыто"
+    stamp = when_utc.astimezone(UTC).strftime("%d.%m %H:%M UTC")
+    return f"{_WORK_STATE_SENTINEL}{label} — {html.escape(user_name)} · {stamp}"
+
+
+def alert_kb(email_id: int, *, include_details: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(text="🛠 В работу", callback_data=f"{WORK_CB_PREFIX}prog:{email_id}"),
+            InlineKeyboardButton(text="✅ Закрыть", callback_data=f"{WORK_CB_PREFIX}done:{email_id}"),
         ]
-    )
+    ]
+    if include_details:
+        rows.append(
+            [InlineKeyboardButton(text="📄 Подробности (.eml)", callback_data=f"{DETAILS_CB_PREFIX}{email_id}")]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _icon(level: RiskLevel) -> str:
@@ -142,8 +172,9 @@ def _bind_owner_text(hostname: str, *, min_risk: str) -> str:
     return (
         f"Bind owner for host: {hostname}\n"
         f"Min risk: {min_risk}\n\n"
-        "Send a message with the owner's Telegram user_id (just digits).\n"
-        "Tip: user can /start the bot and copy user_id."
+        "Нажмите «👤 Выбрать владельца» под полем ввода и выберите пользователя.\n"
+        "Владелец должен предварительно нажать /start у этого бота.\n"
+        "Запасной вариант: /bind HOST USER_ID [MIN_RISK]."
     )
 
 
@@ -202,7 +233,7 @@ def _history_list_text(hostname: str, *, total: int, page: int, pages: int) -> s
 
 
 def _history_list_kb(
-    rows: list[tuple[int, datetime, str, int, str | None]],
+    rows: list[tuple[int, datetime, str, int]],
     *,
     asset_id: int,
     asset_page: int,
@@ -210,13 +241,12 @@ def _history_list_kb(
     pages: int,
 ) -> InlineKeyboardMarkup:
     kb: list[list[InlineKeyboardButton]] = []
-    for tg_msg_id, sent_at, risk, email_id, model_used in rows:
+    for tg_msg_id, sent_at, risk, email_id in rows:
         stamp = sent_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M")
-        model = (model_used or "-")
         kb.append(
             [
                 InlineKeyboardButton(
-                    text=f"{stamp} | {risk} | email_id={email_id} | {model}",
+                    text=f"{stamp} | {risk} | email_id={email_id}",
                     callback_data=f"{ASSET_CB_PREFIX}histopen:{asset_id}:{asset_page}:{page}:{tg_msg_id}",
                 )
             ]
@@ -283,6 +313,7 @@ def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
     # - only admins (telegram_admin_user_ids) can manage /assets and view raw emails
     # Пустой список админов не должен превращать allowed_user_ids в админов.
     admin_set = set(org.telegram_admin_user_ids or [])
+    admin_chat_set = set(org.admin_chats)
     # admin_user_id -> (asset_id, asset_page, min_risk, origin_chat_id, origin_message_id)
     bind_sessions: dict[int, tuple[int, int, str, int, int]] = {}
 
@@ -348,44 +379,41 @@ def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
         await db.upsert_asset_recipient(org=org_id, asset_id=asset_id, chat_id=user_id, user_id=user_id, min_risk=min_risk, enabled=True)
         await m.answer(f"OK: bound host `{hn}` -> owner user_id={user_id} (min_risk={min_risk}).")
 
-    # Capture only non-command text messages (so it won't swallow /assets, /unbind, etc.)
-    @router.message(F.text & ~F.text.startswith("/"))
-    async def _bind_owner_capture(m: TgMessage) -> None:
+    @router.message(F.users_shared)
+    async def _bind_owner_shared(m: TgMessage) -> None:
         """
-        If admin clicked "Bind owner" in /assets card, capture next message as user_id and apply binding.
-        This runs before the generic fallback handler (it's defined earlier in file order).
+        Владелец выбирается нативной кнопкой request_users (UsersShared),
+        без ручного ввода user_id цифрами.
         """
         uid = m.from_user.id if m.from_user else None
-        if uid is None:
+        if uid is None or not _is_admin(uid):
             return
-        if uid not in bind_sessions:
+        session = bind_sessions.pop(uid, None)
+        if not session:
+            await m.answer(
+                "Сначала откройте /assets → «Bind owner» у нужного хоста.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
             return
-        if not _is_admin(uid):
-            bind_sessions.pop(uid, None)
-            return
-        text = (m.text or "").strip()
-        # Ignore commands (admin might type /assets etc)
-        if text.startswith("/"):
-            return
-        mm = re.search(r"\b(\d{5,})\b", text)
-        if not mm:
-            await m.answer("Please send the owner's Telegram user_id as digits (e.g. 123456789).")
-            return
-        owner_id = int(mm.group(1))
-        asset_id, asset_page, min_risk, origin_chat_id, origin_message_id = bind_sessions.pop(uid)
+        asset_id, asset_page, min_risk, origin_chat_id, origin_message_id = session
         asset = await db.get_asset_by_id(org_id, asset_id)
         if not asset:
-            await m.answer("Host not found (asset deleted?).")
+            await m.answer("Host not found (asset deleted?).", reply_markup=ReplyKeyboardRemove())
             return
         _, hostname, t = asset
-        await db.upsert_asset_recipient(
-            org=org_id,
-            asset_id=asset_id,
-            chat_id=owner_id,
-            user_id=owner_id,
-            min_risk=min_risk,
-            enabled=True,
-        )
+        shared = m.users_shared
+        if shared is None or not shared.users:
+            await m.answer("Пользователь не выбран.", reply_markup=ReplyKeyboardRemove())
+            return
+        for u in shared.users:
+            await db.upsert_asset_recipient(
+                org=org_id,
+                asset_id=asset_id,
+                chat_id=u.user_id,
+                user_id=u.user_id,
+                min_risk=min_risk,
+                enabled=True,
+            )
         # Update the assets card message (best-effort)
         try:
             recs0 = await db.list_asset_recipients(org=org_id, asset_id=asset_id)
@@ -398,7 +426,11 @@ def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
             )
         except Exception:
             pass
-        await m.answer(f"OK: bound host `{hostname}` -> owner user_id={owner_id} (min_risk={min_risk}).")
+        owners = ", ".join(str(u.user_id) for u in shared.users)
+        await m.answer(
+            f"OK: bound host `{hostname}` -> owner(s) {owners} (min_risk={min_risk}).",
+            reply_markup=ReplyKeyboardRemove(),
+        )
 
     @router.message(Command("unbind"))
     async def unbind_owner(m: TgMessage) -> None:
@@ -546,11 +578,34 @@ def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
             await cb.message.edit_text("Not found")
             return
         _, hostname, _t = asset
+        already_binding = cb.from_user.id in bind_sessions
         bind_sessions[cb.from_user.id] = (asset_id, asset_page, min_risk, cb.message.chat.id, cb.message.message_id)
         await cb.message.edit_text(
             _bind_owner_text(hostname, min_risk=min_risk),
             reply_markup=_bind_owner_kb(asset_id, page=asset_page, min_risk=min_risk),
         )
+        if not already_binding:
+            # Reply-клавиатура с нативным выбором пользователя (request_users).
+            # При смене min_risk повторно не шлём, чтобы не спамить.
+            await cb.message.answer(
+                "Выберите владельца кнопкой ниже (или /bind HOST USER_ID).",
+                reply_markup=ReplyKeyboardMarkup(
+                    keyboard=[
+                        [
+                            KeyboardButton(
+                                text="👤 Выбрать владельца",
+                                request_users=KeyboardButtonRequestUsers(
+                                    request_id=asset_id,
+                                    user_is_bot=False,
+                                    max_quantity=1,
+                                ),
+                            )
+                        ]
+                    ],
+                    resize_keyboard=True,
+                    one_time_keyboard=True,
+                ),
+            )
 
     @router.callback_query(F.data.startswith(f"{ASSET_CB_PREFIX}set:"))
     async def asset_set_cb(cb: CallbackQuery) -> None:
@@ -727,6 +782,59 @@ def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
                 ),
             )
 
+    @router.callback_query(F.data.startswith(WORK_CB_PREFIX))
+    async def work_state_cb(cb: CallbackQuery) -> None:
+        """Отметка «В работу»/«Закрыто»: состояние инцидента + футер во всех копиях алерта."""
+        uid = cb.from_user.id if cb.from_user else None
+        if uid is None:
+            await _deny_callback(cb)
+            return
+        parts = (cb.data or "").split(":")
+        # work:<prog|done>:<email_id>
+        if len(parts) < 3:
+            return
+        state = "IN_PROGRESS" if parts[1] == "prog" else "RESOLVED"
+        try:
+            email_id = int(parts[2])
+        except Exception:
+            return
+        # Права: админ — всегда; владелец — в личке, где он получил этот алерт.
+        allowed = _is_admin(uid)
+        if not allowed and cb.message and cb.message.chat.type == "private":
+            allowed = await db.has_telegram_message(org=org_id, email_id=email_id, chat_id=uid)
+        if not allowed:
+            await _deny_callback(cb)
+            return
+        try:
+            await cb.answer()
+        except Exception:
+            pass
+        fp = await db.get_incident_fingerprint_for_email(org_id, email_id)
+        if not fp:
+            if cb.message:
+                await cb.message.answer("Не удалось определить инцидент для этого алерта.")
+            return
+        user_name = cb.from_user.full_name if cb.from_user else str(uid)
+        now = datetime.now(tz=UTC)
+        await db.set_incident_state(
+            org_id, fp, state=state, user_id=uid, user_name=user_name, now_utc=now
+        )
+        footer = work_state_footer(state, user_name, now)
+        for tg_pk, chat_id, tg_msg_id, text in await db.list_telegram_messages_for_email(org_id, email_id):
+            new_text = strip_work_state(text) + footer
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=tg_msg_id,
+                    text=new_text,
+                    parse_mode="HTML",
+                    reply_markup=alert_kb(email_id, include_details=chat_id in admin_chat_set),
+                )
+                await db.update_telegram_message_text(org_id, tg_pk, text_sent=new_text)
+            except Exception:
+                # Копия могла быть удалена/недоступна — остальные копии всё равно отмечаем.
+                pass
+
     @router.callback_query(F.data.startswith(DETAILS_CB_PREFIX))
     async def details(cb: CallbackQuery) -> None:
         # Raw email is admins-only (safe by default).
@@ -753,17 +861,25 @@ def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
             if cb.message:
                 await cb.message.answer("Not found")
             return
-        # Telegram message size limit: split into chunks
-        chunk = 3500
         if not cb.message:
             return
-        for i in range(0, len(raw), chunk):
-            safe = html.escape(raw[i : i + chunk])
-            await cb.message.answer(f"<pre>{safe}</pre>", parse_mode="HTML")
+        # Исходное письмо одним файлом .eml: не режем на простыни <pre>-сообщений,
+        # письмо можно открыть в почтовом клиенте или переслать коллеге.
+        doc = BufferedInputFile(raw.encode("utf-8", errors="replace"), filename=f"socana-email-{email_id}.eml")
+        await cb.message.answer_document(document=doc, caption=f"Исходное письмо (email_id={email_id})")
 
     # claim callbacks removed (manual admin binding flow)
 
     return BotRuntime(bot=bot, dp=dp, router=router, org=org)
+
+
+def _render_dispatch_text(msg: DispatchMessage) -> str:
+    if msg.is_html:
+        # Product alerts are rendered and escaped field-by-field in tasks.py.
+        return msg.text
+    # Backward-compatible safe rendering for legacy/plain fallback messages.
+    body = html.escape(msg.text)
+    return f"{_icon(msg.risk_level)}\n<pre>{body}</pre>"
 
 
 async def send_dispatch(
@@ -773,14 +889,31 @@ async def send_dispatch(
     *,
     include_details_button: bool = True,
 ) -> tuple[str, int]:
-    if msg.is_html:
-        # Product alerts are rendered and escaped field-by-field in tasks.py.
-        text = msg.text
-    else:
-        # Backward-compatible safe rendering for legacy/plain fallback messages.
-        body = html.escape(msg.text)
-        text = f"{_icon(msg.risk_level)}\n<pre>{body}</pre>"
-    kb = _details_kb(msg.email_id) if include_details_button else None
+    text = _render_dispatch_text(msg)
+    kb = alert_kb(msg.email_id, include_details=include_details_button)
     m = await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=kb)
     return text, m.message_id
+
+
+async def edit_dispatch(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    msg: DispatchMessage,
+    *,
+    include_details_button: bool = True,
+    state_footer: str | None = None,
+) -> str:
+    """
+    Бёрст повторов инцидента: обновляем уже отправленный алерт вместо нового
+    сообщения. state_footer сохраняет отметку «В работу»/«Закрыто», если была.
+    """
+    text = _render_dispatch_text(msg)
+    if state_footer:
+        text = strip_work_state(text) + state_footer
+    kb = alert_kb(msg.email_id, include_details=include_details_button)
+    await bot.edit_message_text(
+        chat_id=chat_id, message_id=message_id, text=text, parse_mode="HTML", reply_markup=kb
+    )
+    return text
 

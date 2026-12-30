@@ -23,7 +23,7 @@ class LifecycleDedupTests(unittest.IsolatedAsyncioTestCase):
         self, *, status: str, seconds: int, org: str = "acme", delivered: bool = True
     ) -> tuple[bool, int]:
         now = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds)
-        send, count = await self.db.should_send_alert(
+        send, count, _reason = await self.db.should_send_alert(
             org,
             fingerprint="a" * 64,
             now_utc=now,
@@ -65,6 +65,34 @@ class LifecycleDedupTests(unittest.IsolatedAsyncioTestCase):
         # После успешной доставки повторы снова подавляются.
         self.assertEqual(await self._send(status="UNKNOWN", seconds=20), (True, 3))
         self.assertEqual(await self._send(status="UNKNOWN", seconds=30), (False, 4))
+
+    async def test_dedup_reasons_new_repeat_window(self) -> None:
+        base = datetime(2026, 1, 1, tzinfo=UTC)
+
+        async def reason_at(seconds: int) -> tuple[bool, str]:
+            send, _count, reason = await self.db.should_send_alert(
+                "acme",
+                fingerprint="a" * 64,
+                now_utc=base + timedelta(seconds=seconds),
+                window_seconds=600,
+                repeat_threshold=3,
+                email_id=seconds + 1,
+                status="UNKNOWN",
+            )
+            if send:
+                await self.db.confirm_alert_sent(
+                    "acme", "a" * 64, base + timedelta(seconds=seconds), "UNKNOWN"
+                )
+            return send, reason
+
+        # Непрерывный бёрст (наблюдения каждые 300с при окне 600с):
+        # после порога повторов алерт обновляется редактированием, не новым сообщением.
+        self.assertEqual(await reason_at(0), (True, "new"))
+        self.assertEqual(await reason_at(300), (False, "suppressed"))
+        self.assertEqual(await reason_at(600), (False, "suppressed"))
+        self.assertEqual(await reason_at(900), (True, "repeat"))
+        # Пауза больше окна — это уже новый алерт сообщением.
+        self.assertEqual(await reason_at(1600), (True, "window"))
 
 
 class TenantIsolationTests(unittest.IsolatedAsyncioTestCase):

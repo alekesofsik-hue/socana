@@ -10,7 +10,7 @@ from time import monotonic
 from tenacity import retry, stop_after_attempt, wait_exponential
 from aiogram import Bot
 
-from soc_core.bot import BotRuntime, build_bot, send_dispatch
+from soc_core.bot import BotRuntime, alert_kb, build_bot, edit_dispatch, send_dispatch, work_state_footer
 from soc_core.config import OrgSettings, Settings
 from soc_core.database import Database
 from soc_core.imap_client import ImapClient
@@ -26,10 +26,10 @@ from soc_core.tasks import (
 logger = logging.getLogger("socana")
 
 _RISK_RANK = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
-_virustotal_backoff_until: datetime | None = None
+_opentip_backoff_until: datetime | None = None
 
 
-async def _get_virustotal_evidence(
+async def _get_reputation_evidence(
     settings: Settings,
     db: Database,
     web: WebTools,
@@ -37,51 +37,52 @@ async def _get_virustotal_evidence(
 ) -> dict | None:
     """
     Репутация хеша — общий ресурс: кеш не разделён по организациям,
-    поэтому один и тот же хеш проверяется в VirusTotal один раз на весь сервис.
+    поэтому один и тот же хеш проверяется в OpenTIP один раз на весь сервис.
     """
-    global _virustotal_backoff_until
+    global _opentip_backoff_until
 
-    if not sha256 or not settings.virustotal_api_key:
+    if not sha256 or not settings.opentip_api_key:
         return None
 
     sha = sha256.strip().lower()
     now = datetime.now(tz=UTC)
     cached = await db.get_reputation_cache(
-        provider="virustotal",
+        provider="opentip",
         indicator=sha,
         now_utc=now,
     )
     if cached is not None:
         logger.info(
-            "Enrichment: provider=virustotal source=cache indicator=%s status=%s",
+            "Enrichment: provider=opentip source=cache indicator=%s status=%s",
             sha[:12] + "...",
             cached.get("lookup_status", "ok"),
         )
         return cached
 
-    if _virustotal_backoff_until and now < _virustotal_backoff_until:
+    if _opentip_backoff_until and now < _opentip_backoff_until:
         logger.info(
-            "Enrichment: provider=virustotal source=api indicator=%s status=backoff until=%s",
+            "Enrichment: provider=opentip source=api indicator=%s status=backoff until=%s",
             sha[:12] + "...",
-            _virustotal_backoff_until.isoformat(),
+            _opentip_backoff_until.isoformat(),
         )
         return None
 
     started = monotonic()
     try:
-        result = await asyncio.to_thread(web.virustotal_hash_lookup, sha)
+        result = await asyncio.to_thread(web.opentip_hash_lookup, sha)
     except ExternalApiRateLimitError:
-        _virustotal_backoff_until = now + timedelta(minutes=1)
+        # Квота OpenTIP дневная (2000 lookup/день), короткий ретрай бессмысленен.
+        _opentip_backoff_until = now + timedelta(hours=1)
         logger.warning(
-            "Enrichment: provider=virustotal source=api indicator=%s status=rate_limited elapsed_ms=%d backoff_until=%s",
+            "Enrichment: provider=opentip source=api indicator=%s status=quota_exhausted elapsed_ms=%d backoff_until=%s",
             sha[:12] + "...",
             int((monotonic() - started) * 1000),
-            _virustotal_backoff_until.isoformat(),
+            _opentip_backoff_until.isoformat(),
         )
         return None
     except ExternalApiError as exc:
         logger.warning(
-            "Enrichment: provider=virustotal source=api indicator=%s status=error elapsed_ms=%d error=%s",
+            "Enrichment: provider=opentip source=api indicator=%s status=error elapsed_ms=%d error=%s",
             sha[:12] + "...",
             int((monotonic() - started) * 1000),
             type(exc).__name__,
@@ -89,7 +90,7 @@ async def _get_virustotal_evidence(
         return None
     except Exception:
         logger.exception(
-            "Enrichment: provider=virustotal source=api indicator=%s status=unexpected_error",
+            "Enrichment: provider=opentip source=api indicator=%s status=unexpected_error",
             sha[:12] + "...",
         )
         return None
@@ -99,18 +100,18 @@ async def _get_virustotal_evidence(
 
     lookup_status = result.get("lookup_status", "ok")
     if lookup_status == "not_found":
-        ttl = timedelta(minutes=settings.virustotal_negative_cache_ttl_minutes)
+        ttl = timedelta(minutes=settings.opentip_negative_cache_ttl_minutes)
     else:
-        ttl = timedelta(hours=settings.virustotal_cache_ttl_hours)
+        ttl = timedelta(hours=settings.opentip_cache_ttl_hours)
     await db.upsert_reputation_cache(
-        provider="virustotal",
+        provider="opentip",
         indicator=sha,
         result=result,
         fetched_at_utc=now,
         expires_at_utc=now + ttl,
     )
     logger.info(
-        "Enrichment: provider=virustotal source=api indicator=%s status=%s elapsed_ms=%d cached_until=%s",
+        "Enrichment: provider=opentip source=api indicator=%s status=%s elapsed_ms=%d cached_until=%s",
         sha[:12] + "...",
         lookup_status,
         int((monotonic() - started) * 1000),
@@ -164,7 +165,7 @@ async def _poll_once(
             org_id,
             len(superseded_indexes),
         )
-    web = WebTools(settings.virustotal_api_key)
+    web = WebTools(settings.opentip_api_key)
 
     uids_to_mark_seen: list[str] = []
     processed = 0
@@ -231,6 +232,7 @@ async def _poll_once(
                         chat_id=int(r_chat_id),
                         text=stored_text,
                         parse_mode="HTML",
+                        reply_markup=alert_kb(email_id, include_details=False),
                     )
                     await db.add_telegram_message(
                         org=org_id,
@@ -244,6 +246,7 @@ async def _poll_once(
                         model_used=None,
                         llm_fallback=None,
                         text_sent=stored_text,
+                        incident_fingerprint=parsed.event.incident_fingerprint(),
                     )
                 except Exception:
                     logger.exception(
@@ -286,7 +289,7 @@ async def _poll_once(
         now = datetime.now(tz=UTC)
         fp = parsed.event.incident_fingerprint()
         lifecycle_status = normalize_containment_status(parsed.event.result)
-        send, repeats = await db.should_send_alert(
+        send, repeats, reason = await db.should_send_alert(
             org_id,
             fingerprint=fp,
             now_utc=now,
@@ -296,11 +299,12 @@ async def _poll_once(
             status=lifecycle_status.value,
         )
         logger.info(
-            "Dedup: org=%s uid=%s send=%s repeats=%s status=%s incident=%s",
+            "Dedup: org=%s uid=%s send=%s repeats=%s reason=%s status=%s incident=%s",
             org_id,
             parsed.uid,
             send,
             repeats,
+            reason,
             lifecycle_status.value,
             fp[:12] + "...",
         )
@@ -311,7 +315,7 @@ async def _poll_once(
 
         # Внешняя репутация — проверяемое доказательство для детерминированного
         # decision engine (никакой LLM в трактовке алерта не участвует).
-        virustotal_result = await _get_virustotal_evidence(
+        reputation_result = await _get_reputation_evidence(
             settings,
             db,
             web,
@@ -324,7 +328,7 @@ async def _poll_once(
             email_id=email_id,
             event=parsed.event,
             repeats=repeats,
-            virustotal_result=virustotal_result,
+            reputation_result=reputation_result,
         )
 
         if admin_chats:
@@ -334,6 +338,61 @@ async def _poll_once(
                 send_bot = Bot(token=org.telegram_bot_token)
                 close_after = True
             try:
+                # Бёрст повторов в окне: обновляем уже отправленные алерты
+                # (счётчик повторов внутри текста), а не плодим новые сообщения.
+                if reason == "repeat":
+                    prev_rows = await db.list_latest_telegram_messages_for_incident(org_id, fp)
+                    if prev_rows:
+                        state = await db.get_incident_state(org_id, fp)
+                        footer = work_state_footer(*state) if state else None
+                        admin_chat_set = set(admin_chats)
+                        edited_any = False
+                        for tg_pk, chat_id, tg_msg_id, _old_text in prev_rows:
+                            try:
+                                new_text = await edit_dispatch(
+                                    send_bot,
+                                    chat_id,
+                                    tg_msg_id,
+                                    dispatch,
+                                    include_details_button=chat_id in admin_chat_set,
+                                    state_footer=footer,
+                                )
+                                await db.update_telegram_message_text(
+                                    org_id,
+                                    tg_pk,
+                                    text_sent=new_text,
+                                    email_id=email_id,
+                                    risk_level=dispatch.risk_level.value,
+                                    sent_at_utc=now,
+                                )
+                                edited_any = True
+                            except Exception:
+                                logger.exception(
+                                    "Repeat edit failed: org=%s chat_id=%s tg_msg_id=%s",
+                                    org_id,
+                                    chat_id,
+                                    tg_msg_id,
+                                )
+                        if edited_any:
+                            await db.mark_email_telegram_sent(org_id, email_id, now)
+                            await db.confirm_alert_sent(org_id, fp, now, lifecycle_status.value)
+                            if close_after:
+                                await send_bot.session.close()
+                            logger.info(
+                                "Telegram: org=%s repeat edited in %s chat(s) for email_id=%s",
+                                org_id,
+                                len(prev_rows),
+                                email_id,
+                            )
+                            if org.imap_mark_seen:
+                                uids_to_mark_seen.append(parsed.uid)
+                            processed += 1
+                            continue
+                        # Все редактирования упали — шлём новым сообщением ниже.
+
+                # Новый алерт по инциденту снимает старую отметку «В работу»/«Закрыто».
+                await db.clear_incident_state(org_id, fp)
+
                 # 1) Always send to admins (fan-out)
                 admin_sent_any = False
                 for ac in admin_chats:
@@ -354,6 +413,7 @@ async def _poll_once(
                             model_used=None,
                             llm_fallback=None,
                             text_sent=sent_text,
+                            incident_fingerprint=fp,
                         )
                     except Exception:
                         logger.exception(
@@ -403,6 +463,7 @@ async def _poll_once(
                             model_used=None,
                             llm_fallback=None,
                             text_sent=sent_text,
+                            incident_fingerprint=fp,
                         )
                     except Exception:
                         logger.exception(

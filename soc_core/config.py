@@ -58,15 +58,15 @@ class Settings(BaseSettings):
     anti_spam_window_seconds: int = Field(default=600, alias="ANTI_SPAM_WINDOW_SECONDS")
     anti_spam_repeat_threshold: int = Field(default=3, alias="ANTI_SPAM_REPEAT_THRESHOLD")
 
-    virustotal_api_key: str | None = Field(default=None, alias="VIRUSTOTAL_API_KEY")
-    virustotal_cache_ttl_hours: int = Field(default=24, alias="VIRUSTOTAL_CACHE_TTL_HOURS")
-    virustotal_negative_cache_ttl_minutes: int = Field(
-        default=60, alias="VIRUSTOTAL_NEGATIVE_CACHE_TTL_MINUTES"
+    opentip_api_key: str | None = Field(default=None, alias="OPENTIP_API_KEY")
+    opentip_cache_ttl_hours: int = Field(default=24, alias="OPENTIP_CACHE_TTL_HOURS")
+    opentip_negative_cache_ttl_minutes: int = Field(
+        default=60, alias="OPENTIP_NEGATIVE_CACHE_TTL_MINUTES"
     )
 
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
-    @field_validator("virustotal_api_key", mode="before")
+    @field_validator("opentip_api_key", mode="before")
     @classmethod
     def _empty_str_to_none(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     def _positive(cls, v: int) -> int:
         return max(int(v), 1)
 
-    @field_validator("virustotal_cache_ttl_hours", "virustotal_negative_cache_ttl_minutes")
+    @field_validator("opentip_cache_ttl_hours", "opentip_negative_cache_ttl_minutes")
     @classmethod
     def _positive_cache_ttl(cls, v: int) -> int:
         return max(int(v), 1)

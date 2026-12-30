@@ -169,7 +169,7 @@ class IncidentAssessment(BaseModel):
     headline: str
     facts: list[str] = Field(default_factory=list)
     actions: list[str] = Field(default_factory=list)
-    virustotal_summary: str | None = None
+    reputation_summary: str | None = None
 
 
 class DispatchMessage(BaseModel):

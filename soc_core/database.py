@@ -126,10 +126,23 @@ class DedupORM(Base):
     last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
+class IncidentStateORM(Base):
+    """Рабочее состояние инцидента: «В работу» / «Закрыто» (ключ — incident_fingerprint)."""
+
+    __tablename__ = "incident_states"
+
+    org: Mapped[str] = mapped_column(String(32), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
+    state: Mapped[str] = mapped_column(String(16))  # IN_PROGRESS / RESOLVED
+    updated_by_user_id: Mapped[int] = mapped_column(Integer)
+    updated_by_name: Mapped[str] = mapped_column(String(255))
+    updated_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class ReputationCacheORM(Base):
     """
     Глобальный кеш репутации: один и тот же хеш одинаков для всех организаций,
-    поэтому org здесь нет — это экономит лимиты VirusTotal.
+    поэтому org здесь нет — это экономит квоту OpenTIP.
     """
 
     __tablename__ = "reputation_cache"
@@ -154,6 +167,7 @@ class TelegramMessageORM(Base):
 
     sent_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     risk_level: Mapped[str] = mapped_column(String(32))
+    incident_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
 
     ai_enabled: Mapped[int] = mapped_column(Integer, default=0)
     model_used: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -200,6 +214,17 @@ class Database:
             await conn.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_tg_org_device_sent "
                 "ON telegram_messages (org, device, sent_at_utc)"
+            )
+            # create_all не добавляет колонки к уже существующим таблицам:
+            # incident_fingerprint нужен для редактирования повторов инцидента.
+            cols = await conn.exec_driver_sql("PRAGMA table_info(telegram_messages)")
+            if "incident_fingerprint" not in {row[1] for row in cols.fetchall()}:
+                await conn.exec_driver_sql(
+                    "ALTER TABLE telegram_messages ADD COLUMN incident_fingerprint VARCHAR(64)"
+                )
+            await conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_tg_org_incident "
+                "ON telegram_messages (org, incident_fingerprint)"
             )
 
     # ===== Assets =====
@@ -497,6 +522,7 @@ class Database:
         model_used: str | None,
         llm_fallback: str | None,
         text_sent: str,
+        incident_fingerprint: str | None = None,
     ) -> int:
         async with self.Session() as s:
             obj = TelegramMessageORM(
@@ -507,6 +533,7 @@ class Database:
                 telegram_message_id=telegram_message_id,
                 sent_at_utc=sent_at_utc,
                 risk_level=risk_level,
+                incident_fingerprint=incident_fingerprint,
                 ai_enabled=1 if ai_enabled else 0,
                 model_used=model_used,
                 llm_fallback=llm_fallback,
@@ -525,10 +552,10 @@ class Database:
         since_utc: datetime,
         limit: int,
         offset: int = 0,
-    ) -> list[tuple[int, datetime, str, int, str | None]]:
+    ) -> list[tuple[int, datetime, str, int]]:
         """
         Returns list of sent alerts for a device:
-        (tg_msg_pk, sent_at_utc, risk_level, email_id, model_used)
+        (tg_msg_pk, sent_at_utc, risk_level, email_id)
         """
         d = device.strip()
         if not d:
@@ -540,7 +567,6 @@ class Database:
                     TelegramMessageORM.sent_at_utc,
                     TelegramMessageORM.risk_level,
                     TelegramMessageORM.email_id,
-                    TelegramMessageORM.model_used,
                 )
                 .where(TelegramMessageORM.org == org)
                 .where(TelegramMessageORM.device == d)
@@ -550,7 +576,7 @@ class Database:
                 .limit(limit)
             )
             rows = (await s.execute(q)).all()
-        return [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
+        return [(r[0], r[1], r[2], r[3]) for r in rows]
 
     async def count_telegram_history_for_device(
         self, *, org: str, device: str, since_utc: datetime
@@ -608,6 +634,162 @@ class Database:
             if not obj:
                 return None
             return obj.text_sent, obj.risk_level
+
+    async def list_telegram_messages_for_email(
+        self, org: str, email_id: int
+    ) -> list[tuple[int, int, int, str]]:
+        """
+        Returns [(tg_msg_pk, chat_id, telegram_message_id, text_sent)] for an email.
+        Используется, чтобы отметить «В работу»/«Закрыто» во всех копиях алерта.
+        """
+        async with self.Session() as s:
+            rows = (
+                await s.execute(
+                    select(TelegramMessageORM)
+                    .where(TelegramMessageORM.org == org)
+                    .where(TelegramMessageORM.email_id == email_id)
+                    .order_by(TelegramMessageORM.id.asc())
+                )
+            ).scalars().all()
+        return [(r.id, int(r.chat_id), int(r.telegram_message_id), r.text_sent) for r in rows]
+
+    async def list_latest_telegram_messages_for_incident(
+        self, org: str, fingerprint: str
+    ) -> list[tuple[int, int, int, str]]:
+        """
+        Последнее сообщение по инциденту в каждом чате:
+        [(tg_msg_pk, chat_id, telegram_message_id, text_sent)].
+        Нужно для редактирования повторов вместо новых сообщений.
+        """
+        async with self.Session() as s:
+            rows = (
+                await s.execute(
+                    select(TelegramMessageORM)
+                    .where(TelegramMessageORM.org == org)
+                    .where(TelegramMessageORM.incident_fingerprint == fingerprint)
+                    .order_by(TelegramMessageORM.id.desc())
+                )
+            ).scalars().all()
+        out: list[tuple[int, int, int, str]] = []
+        seen_chats: set[int] = set()
+        for r in rows:
+            chat_id = int(r.chat_id)
+            if chat_id in seen_chats:
+                continue
+            seen_chats.add(chat_id)
+            out.append((r.id, chat_id, int(r.telegram_message_id), r.text_sent))
+        return out
+
+    async def update_telegram_message_text(
+        self,
+        org: str,
+        tg_msg_id: int,
+        *,
+        text_sent: str,
+        email_id: int | None = None,
+        risk_level: str | None = None,
+        sent_at_utc: datetime | None = None,
+    ) -> None:
+        """
+        Обновляет запись после редактирования уже отправленного алерта.
+        Не переданные поля (email_id/risk_level/sent_at_utc) не меняются —
+        это нужно для отметок «В работу»/«Закрыто», которые правят только текст.
+        """
+        async with self.Session() as s:
+            obj = await s.scalar(
+                select(TelegramMessageORM)
+                .where(TelegramMessageORM.org == org)
+                .where(TelegramMessageORM.id == tg_msg_id)
+            )
+            if not obj:
+                return
+            obj.text_sent = text_sent
+            if email_id is not None:
+                obj.email_id = email_id
+            if risk_level is not None:
+                obj.risk_level = risk_level
+            if sent_at_utc is not None:
+                obj.sent_at_utc = sent_at_utc
+            await s.commit()
+
+    async def get_incident_fingerprint_for_email(self, org: str, email_id: int) -> str | None:
+        """Восстанавливает incident_fingerprint из сохранённого события письма."""
+        async with self.Session() as s:
+            row = await s.scalar(
+                select(EventORM)
+                .where(EventORM.org == org)
+                .where(EventORM.email_id == email_id)
+                .order_by(EventORM.id.asc())
+                .limit(1)
+            )
+        if not row:
+            return None
+        event = KasperskyEvent(
+            vendor_severity=row.vendor_severity,
+            device=row.device,
+            event_type=row.event_type,
+            detection_name=row.detection_name,
+            object_path=row.object_path,
+            process_name=row.process_name,
+            sha256=row.sha256,
+            user=row.user,
+            result=row.result,
+            event_time=row.event_time_utc,
+        )
+        return event.incident_fingerprint()
+
+    # ===== Incident work state («В работу» / «Закрыто») =====
+    async def get_incident_state(
+        self, org: str, fingerprint: str
+    ) -> tuple[str, str, datetime] | None:
+        """Returns (state, updated_by_name, updated_at_utc) or None."""
+        async with self.Session() as s:
+            obj = await s.get(IncidentStateORM, (org, fingerprint))
+            if not obj:
+                return None
+            return obj.state, obj.updated_by_name, _as_utc(obj.updated_at_utc) or datetime.now(tz=UTC)
+
+    async def set_incident_state(
+        self,
+        org: str,
+        fingerprint: str,
+        *,
+        state: str,
+        user_id: int,
+        user_name: str,
+        now_utc: datetime,
+    ) -> None:
+        async with self.Session() as s:
+            stmt = sqlite_insert(IncidentStateORM).values(
+                org=org,
+                fingerprint=fingerprint,
+                state=state,
+                updated_by_user_id=int(user_id),
+                updated_by_name=user_name,
+                updated_at_utc=now_utc,
+            )
+            await s.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["org", "fingerprint"],
+                    set_={
+                        "state": stmt.excluded.state,
+                        "updated_by_user_id": stmt.excluded.updated_by_user_id,
+                        "updated_by_name": stmt.excluded.updated_by_name,
+                        "updated_at_utc": stmt.excluded.updated_at_utc,
+                    },
+                )
+            )
+            await s.commit()
+
+    async def clear_incident_state(self, org: str, fingerprint: str) -> None:
+        """Новый алерт по инциденту снимает старую отметку «Закрыто»."""
+        async with self.Session() as s:
+            await s.execute(
+                delete(IncidentStateORM)
+                .where(IncidentStateORM.org == org)
+                .where(IncidentStateORM.fingerprint == fingerprint)
+            )
+            await s.commit()
 
     async def has_telegram_message(self, *, org: str, email_id: int, chat_id: int) -> bool:
         async with self.Session() as s:
@@ -773,9 +955,13 @@ class Database:
         repeat_threshold: int,
         email_id: int,
         status: str,
-    ) -> tuple[bool, int]:
+    ) -> tuple[bool, int, str]:
         """
-        Returns (send_alert, current_count).
+        Returns (send_alert, current_count, reason).
+
+        reason: new | lifecycle | window | repeat | suppressed.
+        "repeat" — бёрст повторов в окне: доставляется редактированием
+        уже отправленного алерта, а не новым сообщением.
 
         Spec:
         - Если повтор в окне window_seconds: инкрементировать счетчик, не слать новый алерт
@@ -806,7 +992,7 @@ class Database:
                     )
                 )
                 await s.commit()
-                return True, 1
+                return True, 1, "new"
 
             last_seen = _as_utc(row.last_seen_utc) or now_utc
             last_alert = _as_utc(row.last_alert_at_utc)
@@ -826,23 +1012,28 @@ class Database:
             if last_alert is None:
                 # по этому инциденту ещё ничего не доставлено
                 send = True
+                reason = "new"
             elif lifecycle_transition:
                 send = True
+                reason = "lifecycle"
             elif not within:
                 # окно истекло — считаем это новым алертом
                 send = True
+                reason = "window"
             else:
-                # превышен порог в окне — шлем "бёрст" сообщение, но не чаще окна
+                # превышен порог в окне — обновляем счётчик повторов в уже
+                # отправленном алерте, но не чаще окна
                 send = row.count >= repeat_threshold and (
                     (now_utc - last_alert) > timedelta(seconds=window_seconds)
                 )
+                reason = "repeat" if send else "suppressed"
 
             if not send:
                 row.last_seen_utc = now_utc
                 row.last_status = _merge_status(previous_status, current_status)
 
             await s.commit()
-            return send, row.count
+            return send, row.count, reason
 
     async def confirm_alert_sent(
         self, org: str, fingerprint: str, now_utc: datetime, status: str

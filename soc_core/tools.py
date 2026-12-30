@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime
 import requests
 
 
@@ -13,82 +12,64 @@ class ExternalApiRateLimitError(ExternalApiError):
 
 
 class WebTools:
-    def __init__(self, virustotal_api_key: str | None = None):
-        self.virustotal_api_key = virustotal_api_key
+    def __init__(self, opentip_api_key: str | None = None):
+        self.opentip_api_key = opentip_api_key
 
-    def virustotal_hash_lookup(self, sha256: str) -> dict | None:
+    def opentip_hash_lookup(self, sha256: str) -> dict | None:
         """
-        Looks up a SHA256 hash in VirusTotal v3 API.
+        Looks up a SHA256 hash in Kaspersky OpenTIP API.
         Returns None when disabled/invalid, an explicit not_found result for 404,
-        and raises typed errors for rate limits or transport/API failures.
+        and raises typed errors for quota limits or transport/API failures.
 
         Returned dict keys:
-          - malicious (int): engines that flagged as malicious
-          - suspicious (int): engines that flagged as suspicious
-          - undetected (int): engines that found nothing
-          - total (int): total engines that scanned
-          - first_submission (str | None): ISO date of first submission
-          - classification (str | None): popular threat label (e.g. "trojan.generic")
-          - meaningful_name (str | None): common name of the file
+          - zone (str): Red (malware), Yellow (PUA/adware), Green (clean), Grey (no data)
+          - detection_names (list[str]): up to 3 unique Kaspersky detection names
+          - first_seen (str | None): ISO date when the hash was first seen
         """
-        if not self.virustotal_api_key:
+        if not self.opentip_api_key:
             return None
         sha = sha256.strip().lower()
         if not sha or len(sha) != 64:
             return None
         try:
             r = requests.get(
-                f"https://www.virustotal.com/api/v3/files/{sha}",
-                headers={"x-apikey": self.virustotal_api_key},
+                "https://opentip.kaspersky.com/api/v1/search/hash",
+                params={"request": sha},
+                headers={"x-api-key": self.opentip_api_key},
                 timeout=15,
             )
             if r.status_code == 404:
                 return {"lookup_status": "not_found"}
-            if r.status_code == 429:
-                raise ExternalApiRateLimitError("VirusTotal rate limit exceeded (HTTP 429)")
+            if r.status_code == 403:
+                # OpenTIP сообщает об исчерпании дневной квоты кодом 403, а не 429.
+                raise ExternalApiRateLimitError("OpenTIP daily quota exhausted (HTTP 403)")
             r.raise_for_status()
             data = r.json()
         except ExternalApiRateLimitError:
             raise
         except requests.RequestException as exc:
-            raise ExternalApiError(f"VirusTotal request failed: {exc}") from exc
+            raise ExternalApiError(f"OpenTIP request failed: {exc}") from exc
         except (TypeError, ValueError) as exc:
-            raise ExternalApiError(f"VirusTotal returned invalid JSON: {exc}") from exc
+            raise ExternalApiError(f"OpenTIP returned invalid JSON: {exc}") from exc
 
-        attrs = (data.get("data") or {}).get("attributes") or {}
-        stats = attrs.get("last_analysis_stats") or {}
+        zone = str(data.get("Zone") or "").strip()
+        info = data.get("FileGeneralInfo") or {}
 
-        malicious = int(stats.get("malicious") or 0)
-        suspicious = int(stats.get("suspicious") or 0)
-        undetected = int(stats.get("undetected") or 0)
-        total = malicious + suspicious + undetected + int(stats.get("harmless") or 0)
+        detection_names: list[str] = []
+        for det in data.get("DetectionsInfo") or []:
+            name = str((det or {}).get("DetectionName") or "").strip()
+            if name and name not in detection_names:
+                detection_names.append(name)
 
-        first_submission: str | None = None
-        fs_epoch = attrs.get("first_submission_date")
-        if fs_epoch:
-            try:
-                first_submission = datetime.datetime.fromtimestamp(
-                    int(fs_epoch), tz=datetime.timezone.utc
-                ).strftime("%Y-%m-%d")
-            except Exception:
-                pass
-
-        classification: str | None = None
-        ptc = attrs.get("popular_threat_classification") or {}
-        suggested = ptc.get("suggested_threat_label")
-        if suggested:
-            classification = str(suggested)
-
-        meaningful_name: str | None = attrs.get("meaningful_name") or None
+        first_seen: str | None = None
+        fs = str(info.get("FirstSeen") or "").strip()
+        # OpenTIP использует 1970-01-01T00:00:00Z как заглушку "нет данных".
+        if fs and not fs.startswith("1970-01-01"):
+            first_seen = fs[:10]
 
         return {
             "lookup_status": "ok",
-            "malicious": malicious,
-            "suspicious": suspicious,
-            "undetected": undetected,
-            "total": total,
-            "first_submission": first_submission,
-            "classification": classification,
-            "meaningful_name": meaningful_name,
+            "zone": zone,
+            "detection_names": detection_names[:3],
+            "first_seen": first_seen,
         }
-

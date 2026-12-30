@@ -26,32 +26,36 @@ _Составлен: 2026-02-04_
 
 **Definition of Done:**
 Первичный алерт формируется из проверяемых данных. `Обнаружено` не считается активной
-угрозой, VirusTotal не трактуется как доказательство запуска, а сообщение содержит
+угрозой, репутация OpenTIP не трактуется как доказательство запуска, а сообщение содержит
 не более трёх действий. LLM-слой удалён: статус и приоритет задают только правила.
 
 ---
 
-## Sprint 1 — Обогащение данных: VirusTotal + Shodan (неделя 1-2)
+## Sprint 1 — Обогащение данных: OpenTIP + Shodan (неделя 1-2)
 
-**Цель:** При обработке события автоматически проверять SHA256 через VirusTotal
-и IP/домены через Shodan, передавать результаты агентам в `extra_context`.
+**Цель:** При обработке события автоматически проверять SHA256 через Kaspersky
+OpenTIP и IP/домены через Shodan, передавать результаты в decision engine.
 
-### Этап 1.1 — VirusTotal
+### Этап 1.1 — Kaspersky OpenTIP (замена VirusTotal)
 
-- [x] Добавить `VIRUSTOTAL_API_KEY` в `config.py` (Settings) и `env.example`
-- [x] Реализовать метод `virustotal_hash_lookup(sha256)` в `tools.py`
-  - [x] GET-запрос к `https://www.virustotal.com/api/v3/files/{sha256}`
-  - [x] Парсинг ответа: `last_analysis_stats` (malicious/suspicious/undetected), `first_submission_date`, `popular_threat_classification`
+VirusTotal Public API запрещал коммерческое использование; провайдер заменён
+на Kaspersky OpenTIP (free-план, 2000 lookup/день).
+
+- [x] Добавить `OPENTIP_API_KEY` в `config.py` (Settings) и `env.example`
+- [x] Реализовать метод `opentip_hash_lookup(sha256)` в `tools.py`
+  - [x] GET-запрос к `https://opentip.kaspersky.com/api/v1/search/hash?request=<sha256>` с заголовком `x-api-key`
+  - [x] Парсинг ответа: `Zone` (Red/Yellow/Green/Grey), `DetectionsInfo[].DetectionName`, `FileGeneralInfo.FirstSeen` (заглушка `1970-01-01` = нет данных)
   - [x] Таймаут 15сек, graceful fallback при ошибке (возврат пустого результата, не ломаем pipeline)
-- [x] Интегрировать VirusTotal как независимый evidence-источник для decision engine
-- [x] Форматирование результата: `"VirusTotal: 48/72 движков считают объект вредоносным"`
+- [x] Интегрировать OpenTIP как независимый evidence-источник для decision engine
+  (Red → `CONFIRMED`, Yellow → `LIKELY`)
+- [x] Форматирование результата: `"Kaspersky OpenTIP: вредоносный объект (Trojan.Win32.Agent)"`
 - [x] Добавить универсальный SQLite cache по provider + indicator
-- [x] Добавить положительный/отрицательный TTL и обработку HTTP 429
-- [x] Добавить observability: cache hit, API latency, error/rate-limit status
+- [x] Добавить положительный/отрицательный TTL; HTTP 404 = not found, HTTP 403 = дневная квота исчерпана → часовой backoff
+- [x] Добавить observability: cache hit, API latency, error/quota status
 - [x] Обновить `env.example` и `README.md` (секция конфигурации)
 
 **Definition of Done:**
-При обработке события с SHA256 агент-исследователь получает данные VT в контексте.
+При обработке события с SHA256 decision engine получает данные OpenTIP в контексте.
 При отсутствии ключа или ошибке API — система работает как раньше, без сбоев.
 
 ---
@@ -179,7 +183,7 @@ LLM-слой удалён, поэтому шаги устранения расш
 
 | Файл | Роль в проекте |
 |------|---------------|
-| `soc_core/tools.py` | Внешняя репутация (VirusTotal → + Shodan, AbuseIPDB) |
+| `soc_core/tools.py` | Внешняя репутация (Kaspersky OpenTIP → + Shodan, AbuseIPDB) |
 | `soc_core/config.py` | Глобальные настройки из `.env` (`Settings`) + настройки организаций из `orgs.yaml` (`OrgSettings`) |
 | `soc_core/app.py` | Один процесс: IMAP polling всех организаций → enrichment → decision engine → Telegram-боты организаций |
 | `soc_core/tasks.py` | Rules-first enrichment + детерминированный decision engine + форматирование алерта |
