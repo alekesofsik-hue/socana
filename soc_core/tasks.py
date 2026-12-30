@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import html
 import logging
-from datetime import UTC
 
+from soc_core.config import OrgSettings
 from soc_core.database import Database
 from soc_core.models import (
     AssetType,
@@ -94,37 +94,6 @@ def enrich_with_rules(event: KasperskyEvent, asset_type: AssetType | None) -> En
     if asset_type == AssetType.UNCLASSIFIED:
         reason = "Asset is UNCLASSIFIED (needs classification)"
     return EnrichedEvent(event=event, asset_type=asset_type, risk_level=rl, risk_reason=reason)
-
-
-def format_rules_summary(enriched: EnrichedEvent, repeats: int) -> str:
-    ev = enriched.event
-    icon = {
-        RiskLevel.CRITICAL: "🔴",
-        RiskLevel.HIGH: "🔴",
-        RiskLevel.MEDIUM: "🟡",
-        RiskLevel.LOW: "🟢",
-        RiskLevel.INFO: "🟢",
-    }[enriched.risk_level]
-
-    lines: list[str] = []
-    lines.append(f"{icon} | {enriched.risk_level.value} | {(ev.event_type or 'Event').strip()} | {(ev.device or 'unknown').strip()}")
-    if enriched.asset_type:
-        lines.append(f"Asset: {enriched.asset_type.value}")
-    if enriched.risk_reason:
-        lines.append(f"Reason: {enriched.risk_reason}")
-    if ev.detection_name:
-        lines.append(f"Detection: {ev.detection_name}")
-    if ev.object_path:
-        lines.append(f"Object: `{ev.object_path}`")
-    if ev.sha256:
-        lines.append(f"SHA256: `{ev.sha256}`")
-    if ev.user:
-        lines.append(f"User: {ev.user}")
-    if ev.event_time:
-        lines.append(f"Time(UTC): {ev.event_time.astimezone(UTC).isoformat()}")
-    if repeats > 1:
-        lines.append(f"Repeats (dedup counter): {repeats}")
-    return "\n".join(lines)
 
 
 def normalize_containment_status(result: str | None) -> ContainmentStatus:
@@ -441,6 +410,8 @@ def build_incident_assessment(
 def format_product_alert_html(
     assessment: IncidentAssessment,
     event: KasperskyEvent,
+    *,
+    org_label: str = "",
 ) -> str:
     """Render a compact Telegram HTML message. No LLM prose is accepted here."""
     priority_icon = {
@@ -484,13 +455,17 @@ def format_product_alert_html(
     device = html.escape((event.device or "unknown").strip())
     lines = [
         f"{priority_icon} <b>{assessment.priority.value} · {status_label} · {device}</b>",
+    ]
+    if org_label:
+        lines.append(f"Организация: {html.escape(org_label)}")
+    lines.extend([
         "",
         f"<b>Что произошло</b>",
         html.escape(assessment.headline),
         "",
         f"<b>Оценка</b>",
         f"{html.escape(assessment_label)} · потенциальный риск {assessment.risk_level.value}",
-    ]
+    ])
     for fact in assessment.facts[:4]:
         lines.append(f"• {html.escape(fact)}")
 
@@ -511,14 +486,13 @@ def format_product_alert_html(
 
 async def build_dispatch_message(
     db: Database,
+    org: OrgSettings,
     email_id: int,
     event: KasperskyEvent,
     repeats: int,
-    enable_llm: bool,
-    llm_runner,
     virustotal_result: dict | None = None,
 ) -> DispatchMessage:
-    asset_type = await db.get_asset_type(event.device)
+    asset_type = await db.get_asset_type(org.id, event.device)
     enriched = enrich_with_rules(event, asset_type)
     assessment = build_incident_assessment(
         enriched,
@@ -526,7 +500,8 @@ async def build_dispatch_message(
         virustotal_result=virustotal_result,
     )
     logger.info(
-        "Decision: email_id=%s device=%s category=%s status=%s confidence=%s priority=%s risk=%s",
+        "Decision: org=%s email_id=%s device=%s category=%s status=%s confidence=%s priority=%s risk=%s",
+        org.id,
         email_id,
         event.device or "unknown",
         assessment.category.value,
@@ -535,11 +510,9 @@ async def build_dispatch_message(
         assessment.priority.value,
         assessment.risk_level.value,
     )
-    text = format_product_alert_html(assessment, event)
+    text = format_product_alert_html(assessment, event, org_label=org.label)
 
-    # The primary alert is deliberately deterministic. CrewAI remains available
-    # for a future investigation/details flow, but cannot set status or actions.
-    _ = enable_llm, llm_runner
+    # Алерт полностью детерминированный: статус и действия задаёт decision engine.
     return DispatchMessage(
         text=text,
         email_id=email_id,

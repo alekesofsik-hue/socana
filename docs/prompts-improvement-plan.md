@@ -1,6 +1,11 @@
-# План улучшения промптов CrewAI (SOCANA)
+# План улучшения промптов CrewAI (SOCANA) — АРХИВ
 
 _Составлен: 2026-02-04_
+
+> **Документ неактуален.** LLM-слой (`agents.py`, `prompts.py`, `prompts.yaml`)
+> удалён из проекта: он не вызывался pipeline. Алерт строится детерминированным
+> decision engine — см. `docs/product-alert-architecture.md`. Текст ниже сохранён
+> только как история решений.
 
 ## Что анализировалось
 
@@ -97,5 +102,10 @@ CrewAI передаёт результаты как текст. Просить �
 | `soc_core/prompts.yaml` | Конфиг промптов (редактируется без правок кода) |
 | `soc_core/prompts.py` | Pydantic-модели + загрузка YAML с fallback на дефолты |
 | `soc_core/agents.py` | Создание CrewAI-агентов и задач, сборка `base_ctx` |
-| `soc_core/app.py` | Загрузка промптов и вызов `run_crewai_analysis()` |
+| `soc_core/tasks.py` | Детерминированный decision engine и форматирование алерта (промпты не загружает и не вызывает) |
 | `.env` → `PROMPTS_PATH` | Позволяет подключить внешний YAML вместо `soc_core/prompts.yaml` |
+
+Примечание: CrewAI-слой удалён из pipeline обработки как недостижимый.
+`app.py` не загружает промпты и не вызывает `run_crewai_analysis()` — первичный
+алерт строится детерминированным decision engine в `soc_core/tasks.py`.
+Файлы промптов остаются в репозитории для возможного будущего investigation-потока.

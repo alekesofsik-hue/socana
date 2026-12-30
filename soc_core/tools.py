@@ -13,40 +13,8 @@ class ExternalApiRateLimitError(ExternalApiError):
 
 
 class WebTools:
-    def __init__(
-        self,
-        serper_api_key: str | None = None,
-        tavily_api_key: str | None = None,
-        virustotal_api_key: str | None = None,
-    ):
-        self.serper_api_key = serper_api_key
-        self.tavily_api_key = tavily_api_key
+    def __init__(self, virustotal_api_key: str | None = None):
         self.virustotal_api_key = virustotal_api_key
-
-    def serper_search(self, query: str, num: int = 5) -> list[dict]:
-        if not self.serper_api_key:
-            return []
-        r = requests.post(
-            "https://google.serper.dev/search",
-            headers={"X-API-KEY": self.serper_api_key, "Content-Type": "application/json"},
-            json={"q": query, "num": num},
-            timeout=20,
-        )
-        r.raise_for_status()
-        data = r.json()
-        return data.get("organic", []) or []
-
-    def tavily_search(self, query: str, max_results: int = 5) -> list[dict]:
-        if not self.tavily_api_key:
-            return []
-        r = requests.post(
-            "https://api.tavily.com/search",
-            json={"api_key": self.tavily_api_key, "query": query, "max_results": max_results},
-            timeout=20,
-        )
-        r.raise_for_status()
-        data = r.json()
-        return data.get("results", []) or []
 
     def virustotal_hash_lookup(self, sha256: str) -> dict | None:
         """
@@ -123,31 +91,4 @@ class WebTools:
             "classification": classification,
             "meaningful_name": meaningful_name,
         }
-
-    @staticmethod
-    def format_virustotal_result(vt: dict | None) -> str | None:
-        """
-        Formats VT lookup result into a single line for extra_context.
-        Returns None if vt is None or has no detections (to avoid noisy context).
-        """
-        if not vt:
-            return None
-        if vt.get("lookup_status") not in (None, "ok"):
-            return None
-        malicious = vt.get("malicious") or 0
-        suspicious = vt.get("suspicious") or 0
-        total = vt.get("total") or 0
-        if total == 0:
-            return None
-
-        parts = [f"VirusTotal: {malicious}/{total} engines detect as malicious"]
-        if suspicious:
-            parts.append(f"{suspicious} suspicious")
-        if vt.get("first_submission"):
-            parts.append(f"first seen: {vt['first_submission']}")
-        if vt.get("classification"):
-            parts.append(f"classification: {vt['classification']}")
-        if vt.get("meaningful_name"):
-            parts.append(f"name: {vt['meaningful_name']}")
-        return " | ".join(parts)
 

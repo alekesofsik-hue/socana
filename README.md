@@ -1,24 +1,34 @@
 # SOCANA
 
-**SOCANA** — гибридный сервис (Rules + AI) для чтения алертов Kaspersky из IMAP, анализа с учетом контекста инфраструктуры и отправки отчетов в Telegram.
+**SOCANA** — мультитенантный сервис для чтения алертов Kaspersky из IMAP, анализа с учетом контекста инфраструктуры и отправки отчетов в Telegram. Один процесс обслуживает все организации из `orgs.yaml`: у каждой организации свой IMAP-ящик и свой Telegram-бот.
 
 ## Возможности
 
+- Один процесс на все организации: N IMAP-лупов + N Telegram-ботов, один systemd-сервис
 - IMAP polling (SSL) + фильтрация писем по `FROM cloud_noreply@kaspersky.com`
 - Детерминированный парсер писем (HTML/Text → key-value → нормализованный `KasperskyEvent`)
 - Контекст активов (SQLite): `UNCLASSIFIED` / `SERVER` / `WORKSTATION`
-- Дедупликация/анти-спам: окно `ANTI_SPAM_WINDOW_SECONDS` + порог `ANTI_SPAM_REPEAT_THRESHOLD`
-- Telegram (aiogram 3.x):
-  - `/assets` — список хостов + классификация (SERVER/WORKSTATION) + удаление
+- Изоляция данных по организациям: одна SQLite БД, колонка `org` во всех таблицах
+- Дедупликация/анти-спам: окно `ANTI_SPAM_WINDOW_SECONDS` + порог `ANTI_SPAM_REPEAT_THRESHOLD` (считаются отдельно по каждой организации)
+- Telegram (aiogram 3.x), отдельный бот на каждую организацию:
+  - `/assets` — список хостов + классификация (SERVER/WORKSTATION) + удаление (строго в рамках своей организации)
   - кнопка **«Подробности»** → вывод raw-текста письма из БД
-- Детерминированный decision engine: статус обработки, уверенность, приоритет P1–P4 и конкретные действия
-- CrewAI сохранён как исследовательский слой, но не управляет первичным Telegram-алертом
+- Детерминированный decision engine: статус обработки, уверенность, приоритет P1–P4 и конкретные действия; в каждом алерте есть строка «Организация: <name>»
+- Ошибка одной организации (например, отозванный токен бота) не останавливает остальные
 
 ## Быстрый старт
 
-1) Создай `.env` по примеру `env.example` (в этом окружении создание dot-файлов может быть ограничено).
+1) Создай `.env` по примеру `env.example` — только глобальные настройки сервиса (в этом окружении создание dot-файлов может быть ограничено).
 
-2) Установи зависимости:
+2) Создай `orgs.yaml` из шаблона `orgs.example.yaml` и заполни организации (IMAP-ящики и Telegram-боты):
+
+```bash
+cp orgs.example.yaml orgs.yaml
+```
+
+`orgs.yaml` содержит секреты (пароли IMAP, токены ботов) и добавлен в `.gitignore`.
+
+3) Установи зависимости:
 
 ```bash
 python -m venv .venv
@@ -26,7 +36,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-3) Запуск:
+4) Запуск (все включённые организации):
 
 ```bash
 python main.py run
@@ -35,12 +45,16 @@ python main.py run
 Дополнительно:
 
 ```bash
-python main.py run-once
-python main.py get-updates
-python main.py imap-debug --sample 10
+python main.py orgs
+python main.py run --org <id>
+python main.py run-once --org <id> --mode latest --limit 25
+python main.py get-updates --org <id>
+python main.py imap-debug --org <id> --sample 10
 python main.py preview-alerts --limit 50
 python main.py reset-db --yes
 ```
+
+Большинство команд принимают `--org <id>` — работать только с одной организацией; без `--org` обрабатываются все включённые организации из `orgs.yaml`. У `imap-debug` флаг `--org` обязателен. `orgs` печатает список организаций без секретов. `reset-db` сбрасывает состояние сразу для ВСЕХ организаций.
 
 `preview-alerts` — безопасный read-only просмотр того, как текущий decision engine
 сформатирует исторические события. Команда не читает IMAP, не вызывает внешние API,
@@ -55,7 +69,7 @@ python main.py preview-alerts --limit 100 --category PROTECTION_DISABLED
 
 ## Установка как системный сервис (systemd) — Вариант 1
 
-Ниже — рекомендуемый способ, чтобы SOCANA **работал постоянно** и **автозапускался после перезагрузки**.
+Ниже — рекомендуемый способ, чтобы SOCANA **работал постоянно** и **автозапускался после перезагрузки**. Один сервис `socana.service` обслуживает все организации: `ExecStart=.venv/bin/python main.py run` без `--org` поднимает все включённые организации из `orgs.yaml`.
 
 ### 1) Убедись, что проект запускается вручную
 
@@ -99,13 +113,13 @@ sudo systemctl stop socana
 ```
 
 Примечания:
-- SOCANA читает `.env` из рабочей директории (см. `WorkingDirectory=/home/ezovskikh_a/apps/socana`). Убедись, что `.env` лежит рядом с `main.py`.
-- Если меняешь `.env` — делай `sudo systemctl restart socana`.
-- Если ты используешь `EnvironmentFile=` в unit-файле: учти, что systemd может некорректно прочитать значения с “особыми” символами (например `#`) и в итоге получится `AUTHENTICATIONFAILED` для IMAP. Рекомендуется **не** подгружать `.env` через `EnvironmentFile` и дать SOCANA читать `.env` самостоятельно.
+- SOCANA читает `.env` и `orgs.yaml` из рабочей директории (см. `WorkingDirectory=/home/ezovskikh_a/apps/socana`). Убедись, что оба файла лежат рядом с `main.py` (или укажи абсолютный `ORGS_PATH` в `.env`).
+- Если меняешь `.env` или `orgs.yaml` — делай `sudo systemctl restart socana`.
+- Если ты используешь `EnvironmentFile=` в unit-файле: учти, что systemd может некорректно прочитать значения с “особыми” символами (например `#`). Рекомендуется **не** подгружать `.env` через `EnvironmentFile` и дать SOCANA читать `.env` самостоятельно. Секреты организаций (пароли IMAP, токены ботов) лежат в `orgs.yaml` — значения с особыми символами бери в одинарные кавычки YAML.
 
 ## Чистый старт (с чистого листа)
 
-Если хочешь полностью обнулить SOCANA (БД событий/дедуп/ассетов) и заново прогнать письма:
+Если хочешь полностью обнулить SOCANA (БД событий/дедуп/ассетов сразу для ВСЕХ организаций) и заново прогнать письма:
 
 - **1) Останови сервис**, если он запущен (`Ctrl+C` в терминале с `python main.py run`).
 - **2) Сбрось БД SOCANA**:
@@ -118,7 +132,7 @@ python main.py reset-db --yes
 - **4) Проверь глазами, что IMAP реально видит UNSEEN**:
 
 ```bash
-python main.py imap-debug --sample 5
+python main.py imap-debug --org <id> --sample 5
 ```
 
 Убедись, что `UNSEEN_FROM > 0`.
@@ -135,63 +149,26 @@ python main.py run-once
 python main.py run
 ```
 
-## Конфигурация (.env)
+## Конфигурация
 
-Все ключи перечислены в `env.example`. Ниже — подробное описание каждого.
+Глобальные настройки сервиса — в `.env` (класс `Settings` в `soc_core/config.py`, шаблон `env.example`). Настройки конкретных организаций — в `orgs.yaml` (класс `OrgSettings`, шаблон `orgs.example.yaml`). `orgs.yaml` — файл с секретами (пароли IMAP, токены ботов), он добавлен в `.gitignore`.
 
-### IMAP
+### Глобальные настройки (.env)
 
-- **IMAP_HOST**: IMAP сервер. Для Timeweb: `imap.timeweb.ru`.
-- **IMAP_PORT**: порт IMAP over SSL. Обычно `993`.
-- **IMAP_USERNAME**: логин IMAP (обычно полный email или имя ящика у провайдера).
-- **IMAP_PASSWORD**: пароль IMAP (или app-password, если включена 2FA).
-- **IMAP_FROM_FILTER**: фильтр отправителя. Для Kaspersky Cloud: `cloud_noreply@kaspersky.com`.
-- **IMAP_MAILBOX**: папка для чтения. Обычно `INBOX`. Можно указать другую, если алерты попадают в отдельную папку.
-- **IMAP_MARK_SEEN**: если `true`, SOCANA после обработки письма ставит флаг `\\Seen` (ack), чтобы UNSEEN polling не гонял одни и те же письма бесконечно.
-  - Рекомендуется `true` для прод/теста, иначе сервис будет каждый цикл видеть те же UNSEEN (и будет расти дедуп-счетчик).
-- **IMAP_POLL_INTERVAL_SECONDS**: интервал проверки IMAP (polling) в секундах.
-  - По умолчанию: `60` (в коде есть минимум `5`, чтобы случайно не поставить 0/1 и не “ддосить” ящик).
-  - Пример: `IMAP_POLL_INTERVAL_SECONDS=120` (проверка раз в 2 минуты).
+Ключей `IMAP_*` и `TELEGRAM_*` в `.env` больше нет — ящик и бот каждой организации настраиваются в `orgs.yaml`.
 
-### Telegram
-
-- **TELEGRAM_BOT_TOKEN**: токен бота от BotFather (формат `123456:ABCDEF...`).
-- **TELEGRAM_CHAT_ID**: числовой `chat_id`, куда SOCANA шлет отчеты.
-  - Если пусто — сервис **не будет отправлять уведомления**, но продолжит парсить и писать в БД.
-  - Как получить: запусти `python main.py get-updates` после того, как отправишь боту любое сообщение.
-- **TELEGRAM_ADMIN_USER_IDS**: список `user_id` Telegram, которые считаются **админами** SOCANA:
-  - могут управлять `/assets` и делать привязку владельца к хосту (через меню `/assets` или `/bind <HOST> <USER_ID>`).
-  - Пример: `TELEGRAM_ADMIN_USER_IDS=123456789,987654321`
-
-#### Рекомендуемый режим “просто и безопасно” (по умолчанию)
-
-- **1 чат для админов**: заполни только `TELEGRAM_CHAT_ID`.
-- **Админы по user_id**: заполни `TELEGRAM_ADMIN_USER_IDS`.
-- **Онбординг владельцев**:
-  - пользователь пишет боту `/start` и сразу видит свой `user_id`
-  - админ привязывает `user_id` к хосту в `/assets` → кнопка **Bind owner**
-- **Важно про безопасность**:
-  - “raw email / Подробности” доступны **только админам**
-  - владельцам хостов алерты отправляются **без** кнопки “Подробности” (чтобы не раскрывать raw‑письма)
-
-#### Advanced / optional
-
-- **TELEGRAM_ADMIN_CHAT_IDS**: дополнительные `chat_id` (через запятую), куда SOCANA будет отправлять алерты **всегда** (вместе с `TELEGRAM_CHAT_ID`, если он задан).
-  - Пример: `TELEGRAM_ADMIN_CHAT_IDS=-1001234567890,123456789`
-- **TELEGRAM_ALLOWED_USER_IDS**: старый глобальный allow-list (может мешать онбордингу пользователей). Обычно оставляй пустым.
-
-### Database
-
-- **SQLITE_PATH**: путь к SQLite файлу.
+- **ORGS_PATH**: путь к файлу организаций. По умолчанию `orgs.yaml`; абсолютный путь надёжнее для systemd.
+- **SQLITE_PATH**: путь к SQLite файлу. Одна БД на все организации, изоляция данных колонкой `org`.
   - Рекомендуется **абсолютный путь** (пример в `env.example`).
   - Файл будет создан автоматически (таблицы — тоже) при первом запуске.
 
-### Dedup / Anti-spam (строки 17–19 в `env.example`)
+#### Dedup / Anti-spam
 
 Для Telegram SOCANA считает lifecycle fingerprint:
 `device + detection_name + object_path + sha256`.
 `event_type` и `result` намеренно не входят в ключ — благодаря этому письма
 `Обнаружено → Запрещено/Удалено` связываются с одним объектом.
+Дедупликация считается отдельно для каждой организации.
 
 - Если финальное состояние пришло в том же IMAP poll, промежуточное уведомление не отправляется.
 - Повтор одинакового состояния подавляется.
@@ -212,7 +189,7 @@ python main.py run
     - `3` — хорошо для ловли “зацикленных” повторов.
     - `10+` — если у вас очень шумные источники.
 
-#### Как подбирать `ANTI_SPAM_WINDOW_SECONDS` и `ANTI_SPAM_REPEAT_THRESHOLD`
+##### Как подбирать `ANTI_SPAM_WINDOW_SECONDS` и `ANTI_SPAM_REPEAT_THRESHOLD`
 
 Эти два параметра отвечают за “сколько шума вы готовы видеть” в Telegram при повторяющихся алертах одного типа на одном хосте.
 
@@ -235,101 +212,41 @@ python main.py run
     - **порог** ≈ \(R \times \text{окно\_в\_минутах}\) / 2 (чтобы burst был только при реально заметной волне)
   - Пример: 2 повтора/мин и окно 10 минут → ожидаемо 20 повторов. Порог 10 даст burst только при длительной серии.
 
-#### Готовые профили (рекомендуемые пресеты)
+##### Готовые профили (рекомендуемые пресеты)
 
 Скопируй нужные значения в `.env`.
 
 - **prod (сбалансировано)**:
   - `ANTI_SPAM_WINDOW_SECONDS=600`
   - `ANTI_SPAM_REPEAT_THRESHOLD=3`
-  - `ENABLE_LLM=false`
   - `LOG_LEVEL=INFO`
 
 - **noisy (очень шумная среда / много одинаковых алертов)**:
   - `ANTI_SPAM_WINDOW_SECONDS=1800`
   - `ANTI_SPAM_REPEAT_THRESHOLD=10`
-  - `ENABLE_LLM=false` (включать позже, иначе LLM будет “жечь” лимиты на шум)
   - `LOG_LEVEL=INFO`
 
 - **test (отладка/проверка, увидеть почти всё)**:
   - `ANTI_SPAM_WINDOW_SECONDS=60`
   - `ANTI_SPAM_REPEAT_THRESHOLD=2`
-  - `ENABLE_LLM=false` (или `true`, если тестируешь CrewAI)
   - `LOG_LEVEL=DEBUG`
 
-### AI (строки 21–24 в `env.example`)
+#### Детерминированный алерт (без LLM)
 
-Первичный Telegram-алерт всегда формируется детерминированно в `soc_core/tasks.py`.
-LLM не может назначить статус, приоритет или обязательные действия. Это защищает от
-неподтверждённых утверждений вроде «идёт эксфильтрация» по одному имени детекта.
+Telegram-алерт полностью формируется детерминированно в `soc_core/tasks.py`
+(decision engine). Статус, приоритет и обязательные действия задаются правилами,
+а не моделью. Это защищает от неподтверждённых утверждений вроде «идёт
+эксфильтрация» по одному имени детекта.
 
-- **ENABLE_LLM**: зарезервирован для отдельного investigation-потока CrewAI.
-  - В текущей версии значение не меняет текст первичного алерта.
-  - Рекомендуемое значение: `false`.
+LLM-слой (CrewAI, промпты, ключи `ENABLE_LLM` / `OPENAI_API_KEY` / `OPENAI_MODEL` /
+`PROMPTS_PATH`) и web-поиск (Serper/Tavily) удалены из проекта: они не вызывались
+pipeline и только вводили в заблуждение при настройке. Единственный внешний
+источник обогащения — VirusTotal.
 
-- **OPENAI_API_KEY**: ключ LLM-провайдера для CrewAI investigation-потока.
-  - Для первичных уведомлений не требуется.
+Анти-спам окно включается только после фактической доставки сообщения в Telegram:
+если отправка упала, следующий повтор инцидента снова попробует её отправить.
 
-- **OPENAI_MODEL**: модель для LLM (пример: `gpt-4o-mini`).
-  - Используется как строковый идентификатор при создании CrewAI агентов.
-  - Рекомендация для стабильного теста/прода: `gpt-5-mini-2025-08-07` (быстрее/дешевле, чем pro, и обычно надежнее по коннектам).
-
-- **PROMPTS_PATH**: (опционально) путь к YAML-файлу с промптами/инструкциями CrewAI.
-  - Если не задан — используется дефолтный файл `soc_core/prompts.yaml`.
-  - Удобно, если ты хочешь редактировать промпты без правок кода (например, хранить их рядом с `.env`).
-
-### Файл промптов CrewAI (`soc_core/prompts.yaml`)
-
-В этом файле лежат все “инструкции” для агентов (role/goal/backstory) и суффиксы задач (task prompts).
-Ты можешь безопасно редактировать этот YAML — сервис подхватит изменения при следующей обработке события (перезапуск не обязателен, но рекомендуется).
-
-Минимальная структура:
-
-```yaml
-analyst:
-  role: "Security Analyst (SOC Expert)"
-  goal: "Assess real risk and detect patterns across events"
-  backstory: "..."
-researcher:
-  role: "Threat Researcher (Intelligence)"
-  goal: "Provide MITRE ATT&CK technique and Kaspersky references for HIGH/CRITICAL"
-  backstory: "..."
-dispatcher:
-  role: "Telegram Dispatcher"
-  goal: "Format concise Telegram report"
-  backstory: "..."
-tasks:
-  soc_analysis_suffix: "SOC analysis:"
-  threat_research_suffix: "Threat research (only if HIGH/CRITICAL):"
-  telegram_report_suffix: "Telegram report:"
-```
-
-### Web research tools (строки 26–28 в `env.example`)
-
-Эти ключи нужны Threat Researcher агенту (по желанию), чтобы подтягивать ссылки/описания из внешних источников.
-Если ключи пустые — сервис продолжит работать, просто без web-enrichment.
-
-- **SERPER_API_KEY**: ключ Serper (`google.serper.dev`) для поиска.
-- **TAVILY_API_KEY**: ключ Tavily (`api.tavily.com`) для поиска/сводок.
-
-#### Где взять ключи Serper / Tavily (для тестового запуска)
-
-Эти ключи **не обязательны** для теста SOCANA. Если оставить пустыми — сервис будет работать без web-enrichment.
-Но если ты хочешь, чтобы агент Threat Researcher прикладывал ссылки/контекст из веба, ключи нужны.
-
-- **SERPER_API_KEY (Serper)**:
-  - **Где зарегистрироваться**: `https://serper.dev/`
-  - **Где взять ключ**: после входа в кабинет открой Dashboard/Account → API Key (названия разделов могут отличаться) и создай/скопируй ключ.
-  - **Как проверить**: Serper показывает usage/лимиты в дашборде. В SOCANA запросы идут на `https://google.serper.dev/search` (см. `soc_core/tools.py`).
-  - **Куда вставить**: в `.env` → `SERPER_API_KEY=...`
-
-- **TAVILY_API_KEY (Tavily)**:
-  - **Где зарегистрироваться**: `https://tavily.com/`
-  - **Где взять ключ**: в кабинете найди API Keys и создай/скопируй ключ.
-  - **Как проверить**: в кабинете Tavily обычно есть usage/квоты. В SOCANA запросы идут на `https://api.tavily.com/search` (см. `soc_core/tools.py`).
-  - **Куда вставить**: в `.env` → `TAVILY_API_KEY=...`
-
-### VirusTotal (опционально)
+#### VirusTotal (опционально)
 
 - **VIRUSTOTAL_API_KEY**: ключ VirusTotal v3 API.
   - При наличии ключа SOCANA автоматически проверяет SHA256 каждого события в VirusTotal
@@ -341,57 +258,155 @@ tasks:
   - **Где зарегистрироваться**: `https://www.virustotal.com/`
   - **Где взять ключ**: Settings → API Key (после входа в аккаунт).
   - **Лимиты бесплатного плана**: 4 запроса/мин, 500 запросов/день.
-    Достаточно для большинства инстансов при `IMAP_POLL_INTERVAL_SECONDS=60`.
+    Кеш репутации общий для всех организаций: один и тот же SHA256 проверяется
+    один раз на весь сервис — это экономит лимит.
   - **Куда вставить**: в `.env` → `VIRUSTOTAL_API_KEY=...`
 
 - **VIRUSTOTAL_CACHE_TTL_HOURS**: срок хранения успешного ответа в SQLite (по умолчанию 24 часа).
 - **VIRUSTOTAL_NEGATIVE_CACHE_TTL_MINUTES**: срок хранения ответа `hash not found` (по умолчанию 60 минут).
 
-Кеш хранится в универсальной таблице `reputation_cache`. Повтор одного SHA256 не расходует
-квоту API до истечения TTL. В журнал пишутся источник (`cache`/`api`), HTTP 429, ошибки,
-время запроса и срок жизни кеша — API-ключ в лог не попадает. После HTTP 429 включается
-минутный backoff: новые обращения временно пропускаются, но кеш продолжает работать.
+Кеш хранится в универсальной таблице `reputation_cache` и намеренно НЕ разделён
+по организациям. Повтор одного SHA256 не расходует квоту API до истечения TTL.
+В журнал пишутся источник (`cache`/`api`), HTTP 429, ошибки, время запроса и срок
+жизни кеша — API-ключ в лог не попадает. После HTTP 429 включается минутный backoff:
+новые обращения временно пропускаются, но кеш продолжает работать.
 
-#### Мини-чеклист тестового запуска
+#### Logging
+
+- **LOG_LEVEL**: уровень логирования (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
+  - `INFO` — дефолт для прод-подобного режима.
+  - `DEBUG` — удобно при отладке парсинга/IMAP.
+
+### Организации (orgs.yaml)
+
+Шаблон — `orgs.example.yaml`. Каждая организация — свой IMAP-ящик и свой Telegram-бот;
+все организации обслуживаются одним процессом и одной БД. Список организаций без
+секретов показывает команда `python main.py orgs`.
+
+Пример организации (из шаблона):
+
+```yaml
+organizations:
+  - id: demo
+    name: DEMO
+    enabled: true
+    imap_host: imap.timeweb.ru
+    imap_port: 993
+    imap_username: kes@example.ru
+    imap_password: 'пароль-в-одинарных-кавычках'
+    imap_from_filter: cloud_noreply@kaspersky.com
+    imap_mailbox: INBOX
+    imap_mark_seen: true
+    imap_poll_interval_seconds: 60
+    telegram_bot_token: '123456:AA...токен-бота-этой-организации'
+    telegram_chat_id: 123456789
+    telegram_admin_user_ids: [123456789]
+    telegram_admin_chat_ids: []
+    telegram_allowed_user_ids: []
+```
+
+Ключи организации (`OrgSettings`):
+
+- **id**: постоянный ключ организации в БД (slug: `a-z`, `0-9`, `_`, `-`, до 32 символов). Менять после запуска нельзя.
+- **name**: метка в алертах и логах (строка «Организация: <name>»). Можно менять свободно.
+- **enabled**: `false` — организация пропускается при запуске.
+- **imap_host** / **imap_port**: IMAP сервер и порт SSL (по умолчанию `imap.timeweb.ru` / `993`).
+- **imap_username** / **imap_password**: логин и пароль ящика, куда падают письма Kaspersky (обязательные). Пароль с особыми символами бери в одинарные кавычки YAML.
+- **imap_from_filter**: фильтр отправителя. Для Kaspersky Cloud: `cloud_noreply@kaspersky.com` (дефолт).
+- **imap_mailbox**: папка для чтения. Обычно `INBOX`. Можно указать другую, если алерты попадают в отдельную папку.
+- **imap_mark_seen**: если `true`, SOCANA после обработки письма ставит флаг `\\Seen` (ack), чтобы UNSEEN polling не гонял одни и те же письма бесконечно. Рекомендуется `true`.
+- **imap_poll_interval_seconds**: интервал проверки IMAP этой организации в секундах.
+  - По умолчанию: `60` (в коде есть минимум `5`, чтобы случайно не поставить 0/1 и не “ддосить” ящик).
+- **telegram_bot_token**: токен бота этой организации от BotFather (формат `123456:ABCDEF...`, обязательный). У каждой организации свой бот.
+- **telegram_chat_id**: числовой `chat_id`, куда уходят алерты организации.
+  - Если пусто — алерты организации **не отправляются**, но парсинг и запись в БД продолжаются.
+  - Как получить: отправь боту любое сообщение и запусти `python main.py get-updates --org <id>` (при остановленном сервисе).
+- **telegram_admin_user_ids**: список `user_id` Telegram, которые считаются **админами** организации:
+  - могут управлять `/assets` и делать привязку владельца к хосту (через меню `/assets` или `/bind <HOST> <USER_ID>`).
+  - Пример: `telegram_admin_user_ids: [123456789, 987654321]`
+  - Если список пуст — админов нет, привилегированные команды недоступны никому (никакого автоматического повышения прав).
+- **telegram_admin_chat_ids**: дополнительные `chat_id`, куда алерты организации отправляются **всегда** (вместе с `telegram_chat_id`, если он задан).
+  - Пример: `telegram_admin_chat_ids: [-1001234567890, 123456789]`
+- **telegram_allowed_user_ids**: устаревшее поле, в коде не используется. Оставляй пустым (удалено будет вместе с миграцией конфига).
+
+Неизвестный ключ в `orgs.yaml` — ошибка запуска: опечатка не должна молча
+подменять настройку значением по умолчанию.
+
+Команды бота работают строго в рамках своей организации: `/assets`, привязка
+владельцев и «Подробности» видят только данные этой организации.
+
+##### Рекомендуемый режим “просто и безопасно” (по умолчанию)
+
+- **1 чат для админов**: заполни только `telegram_chat_id`.
+- **Админы по user_id**: заполни `telegram_admin_user_ids`.
+- **Онбординг владельцев**:
+  - пользователь пишет боту своей организации `/start` и сразу видит свой `user_id`
+  - админ привязывает `user_id` к хосту в `/assets` → кнопка **Bind owner**
+- **Важно про безопасность**:
+  - “raw email / Подробности” доступны **только админам**
+  - владельцам хостов алерты отправляются **без** кнопки “Подробности” (чтобы не раскрывать raw‑письма)
+
+##### Мини-чеклист тестового запуска
 
 - **1) Настрой `.env`** (на базе `env.example`):
-  - **IMAP_\***: логин/пароль ящика, куда падают письма Kaspersky
-  - **TELEGRAM_BOT_TOKEN**: токен бота
+  - **ORGS_PATH**: путь к `orgs.yaml` (абсолютный надёжнее)
   - **SQLITE_PATH**: абсолютный путь (можно оставить как в примере)
   - Для теста рекомендуемый пресет:
     - `ANTI_SPAM_WINDOW_SECONDS=60`
     - `ANTI_SPAM_REPEAT_THRESHOLD=2`
     - `LOG_LEVEL=DEBUG`
 
-- **2) Получи `TELEGRAM_CHAT_ID`**:
-  - Напиши боту любое сообщение (в личку или в группе, где он состоит)
-  - Запусти: `python main.py get-updates`
-  - Скопируй `chat_id=...` в `.env`
+- **2) Создай `orgs.yaml`** из `orgs.example.yaml` и заполни организацию:
+  - **imap_username / imap_password**: логин/пароль ящика, куда падают письма Kaspersky
+  - **telegram_bot_token**: токен бота этой организации
+  - **telegram_admin_user_ids**: твой `user_id`
 
-- **3) Запусти тест**:
-  - Разовый прогон: `python main.py run-once`
-  - Полный режим (bot + polling): `python main.py run`
+- **3) Проверь список организаций**: `python main.py orgs`
+
+- **4) Получи `telegram_chat_id`**:
+  - Напиши боту организации любое сообщение (в личку или в группе, где он состоит)
+  - Останови сервис, если он запущен (иначе конфликт getUpdates)
+  - Запусти: `python main.py get-updates --org <id>`
+  - Скопируй `chat_id=...` в `telegram_chat_id` этой организации в `orgs.yaml`
+
+- **5) Запусти тест**:
+  - Разовый прогон: `python main.py run-once --org <id>`
+  - Полный режим (все боты + polling): `python main.py run`
   - Если “в webmail письма непрочитанные, а SOCANA не видит UNSEEN” или наоборот — проверь реальную картину через IMAP:
-    - `python main.py imap-debug --sample 10`
-
-### Logging (строки 30–31 в `env.example`)
-
-- **LOG_LEVEL**: уровень логирования (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
-  - `INFO` — дефолт для прод-подобного режима.
-  - `DEBUG` — удобно при отладке парсинга/IMAP.
+    - `python main.py imap-debug --org <id> --sample 10`
 
 ## Архитектура
 
+Один процесс обслуживает все организации из `orgs.yaml`: на каждую организацию —
+свой IMAP-луп (polling) и свой Telegram-бот (aiogram). Все боты polled в одном
+процессе с `handle_signals=False`; SIGTERM/SIGINT сервис обрабатывает сам.
+Ошибка одного тенанта (например, отозванный токен) не останавливает остальные.
+
+Данные — одна SQLite БД на все организации с изоляцией колонкой `org` во всех
+таблицах (`assets`, `emails`, `events`, `telegram_messages`, `dedup`,
+`asset_recipients`). Составные уникальные ключи: `org+hostname`, `org+uid`,
+первичный ключ dedup `(org, fingerprint)`. Кеш репутации VirusTotal — общий
+для всех организаций намеренно (экономия лимита 4 запроса/мин).
+
+В каждом алерте есть строка «Организация: <name>». Команды бота работают строго
+в рамках своей организации.
+
 Пакет `soc_core/`:
 
-- `app.py` — асинхронный loop (polling)
-- `config.py` — конфигурация (env → settings)
+- `app.py` — один процесс: N IMAP-лупов + N Telegram-ботов, обработка SIGTERM/SIGINT
+- `config.py` — конфигурация: `Settings` (глобальные из `.env`) + `OrgSettings` (организации из `orgs.yaml`)
 - `imap_client.py` — IMAP клиент (fetch писем)
 - `parser.py` — детерминированный парсер Kaspersky (BeautifulSoup + Regex)
-- `database.py` — SQLite (SQLAlchemy async) + репозитории/дедуп
-- `agents.py` — CrewAI-агенты
-- `tasks.py` — оркестрация AI/Rules pipeline
-- `tools.py` — web tools (Serper/Tavily) для Threat Researcher
-- `bot.py` — aiogram-бот (команды + callbacks)
+- `database.py` — одна SQLite (SQLAlchemy async) + репозитории/дедуп, изоляция по `org`
+- `tasks.py` — детерминированный decision engine + Telegram HTML renderer
+- `tools.py` — внешний API репутации (VirusTotal)
+- `bot.py` — aiogram-боты организаций (команды + callbacks)
 - `models.py` — Pydantic модели домена/DTO
 
+CLI: `python main.py orgs` — список организаций без секретов; флаг `--org <id>`
+в `run`/`run-once`/`get-updates`/`preview-alerts` ограничивает команду одной
+организацией (для `imap-debug` он обязателен). `run-once` возвращает код 1, если
+хотя бы одна организация завершилась с ошибкой.
+
+Проверка после правок: `.venv/bin/python -m unittest discover -s tests`
+(дедуп/lifecycle, изоляция тенантов, конфиг организаций, decision engine, кеш VT).

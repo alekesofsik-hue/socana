@@ -27,7 +27,7 @@ _Составлен: 2026-02-04_
 **Definition of Done:**
 Первичный алерт формируется из проверяемых данных. `Обнаружено` не считается активной
 угрозой, VirusTotal не трактуется как доказательство запуска, а сообщение содержит
-не более трёх действий. CrewAI не управляет статусом и приоритетом.
+не более трёх действий. LLM-слой удалён: статус и приоритет задают только правила.
 
 ---
 
@@ -65,13 +65,12 @@ _Составлен: 2026-02-04_
   - [ ] Парсинг ответа: открытые порты, организация (org), ISP, теги (proxy, vpn, tor), vulns (если есть)
   - [ ] Таймаут 15сек, graceful fallback
 - [ ] Для доменов: предварительный DNS-резолв (или Shodan DNS API) → затем lookup по IP
-- [ ] Интегрировать вызов в `app.py` → `llm_runner()`: если из `object_path` извлечён IP/домен — вызвать lookup, результат в `extra_context`
+- [ ] Интегрировать вызов в `app.py`: если из `object_path` извлечён IP/домен — вызвать lookup и передать результат в decision engine как evidence
 - [ ] Форматирование: `"Shodan: IP 1.2.3.4 | ports: 80,443,8080 | org: BulletproofHosting Ltd | tags: proxy"`
-- [ ] Обновить `researcher.backstory` в `prompts.yaml`: инструкция использовать данные Shodan
 - [ ] Обновить `env.example` и `README.md`
 
 **Definition of Done:**
-При наличии IP/URL в `object_path` агент получает данные Shodan в контексте.
+При наличии IP/URL в `object_path` decision engine получает данные Shodan как evidence.
 Без ключа — пропуск без ошибок.
 
 ---
@@ -100,8 +99,8 @@ _Составлен: 2026-02-04_
 
 ## Sprint 3 — AbuseIPDB + Remediation Advisor (неделя 4)
 
-**Цель:** Добавить проверку репутации IP через AbuseIPDB и 4-го агента
-для генерации конкретных шагов устранения.
+**Цель:** Добавить проверку репутации IP через AbuseIPDB и детерминированный
+блок конкретных шагов устранения.
 
 ### Этап 3.1 — AbuseIPDB
 
@@ -110,26 +109,24 @@ _Составлен: 2026-02-04_
   - [ ] GET-запрос к `https://api.abuseipdb.com/api/v2/check`
   - [ ] Парсинг: `abuseConfidenceScore`, `totalReports`, `countryCode`, `usageType`, `domain`
   - [ ] Таймаут, fallback
-- [ ] Интегрировать в `app.py` → `llm_runner()`: вызывать параллельно с Shodan для тех же IP
+- [ ] Интегрировать в `app.py`: вызывать параллельно с Shodan для тех же IP
 - [ ] Форматирование: `"AbuseIPDB: IP 1.2.3.4 | confidence: 87% | reports: 142 | country: RU | usage: Data Center"`
-- [ ] Обновить `prompts.yaml`, `env.example`, `README.md`
+- [ ] Обновить `env.example`, `README.md`
 
 **Definition of Done:**
-При наличии IP в событии агент получает и Shodan, и AbuseIPDB данные. Оба источника
-дополняют друг друга (Shodan = что на хосте, AbuseIPDB = репутация).
+При наличии IP в событии decision engine получает и Shodan, и AbuseIPDB данные.
+Оба источника дополняют друг друга (Shodan = что на хосте, AbuseIPDB = репутация).
 
 ---
 
-### Этап 3.2 — Remediation Advisor (4-й агент)
+### Этап 3.2 — Remediation Advisor (расширение правил)
 
-- [ ] Добавить секцию `advisor` в `prompts.yaml` (role / goal / backstory)
-- [ ] Добавить поля в `TaskPrompts`: `remediation_suffix`, `expected_output_advisor`
-- [ ] Обновить `_parse_prompts()` и `default_prompts()` в `prompts.py`
-- [ ] Добавить 4-го агента и 4-ю задачу в `agents.py`
-  - [ ] Agent: получает данные от всех трёх предыдущих агентов
-  - [ ] Task: контекст = `base_ctx` + результаты Analyst/Researcher/Dispatcher
-- [ ] Обновить `dispatcher.backstory`: инструкция включать блок "🛠 Действия" из Advisor в финальный отчёт
-- [ ] Тестирование: при `ENABLE_LLM=true` pipeline 4-х агентов работает, при `false` — rules-first без изменений
+LLM-слой удалён, поэтому шаги устранения расширяются в decision engine, а не промптами.
+
+- [ ] Расширить таблицу рекомендаций в `tasks.py`: категория + тип актива → конкретные шаги
+- [ ] Учитывать evidence Shodan/AbuseIPDB при выборе шагов (например, публичный IP → проверить доступность сервиса)
+- [ ] Добавить unit-тесты: HIGH/CRITICAL получают 3-5 шагов, LOW/MEDIUM — без блока
+- [ ] Обновить `docs/product-alert-architecture.md` (формат блока "🛠 Действия")
 
 **Definition of Done:**
 В Telegram-отчёте HIGH/CRITICAL появляется блок "🛠 Действия" с 3-5 конкретными шагами:
@@ -154,15 +151,14 @@ _Составлен: 2026-02-04_
 
 ---
 
-### Correlation Analyst (5-й агент)
+### Correlation Analyst (правила по серии событий)
 
-- [ ] Отдельный агент, получающий на вход не одно событие, а серию за N часов
-- [ ] SQL-запрос `recent_events_for_device(device, hours)` в `database.py`
-- [ ] Формирование таймлайна событий в контексте агента
-- [ ] Агент отвечает на вопрос: "это изолированный инцидент или часть кампании?"
+- [ ] SQL-запрос `recent_events_for_device(org, device, hours)` в `database.py`
+- [ ] Формирование таймлайна событий хоста в рамках одной организации
+- [ ] Правило связности: "это изолированный инцидент или часть кампании?"
 
 **Definition of Done:**
-При наличии ≥3 событий на одном хосте за 2 часа агент-корреляции строит таймлайн
+При наличии ≥3 событий на одном хосте за 2 часа система строит таймлайн
 и даёт вердикт о связности событий.
 
 ---
@@ -172,7 +168,7 @@ _Составлен: 2026-02-04_
 | Идея | Причина исключения |
 |------|--------------------|
 | Kaspersky Security Center API | Не планируется на горизонте 2-3 лет |
-| Поддержка английских писем | Все инстансы на русской локали |
+| Поддержка английских писем | Все организации на русской локали |
 | PDF-отчёт об инциденте | Низкий приоритет для оперативного реагирования |
 | Web-дашборд | Требует централизованной БД, архитектурный сдвиг |
 | Inline-кнопки действий | Не приоритетно |
@@ -183,14 +179,11 @@ _Составлен: 2026-02-04_
 
 | Файл | Роль в проекте |
 |------|---------------|
-| `soc_core/tools.py` | Веб-инструменты (Serper, Tavily → + VT, Shodan, AbuseIPDB) |
-| `soc_core/config.py` | Настройки из `.env` (Pydantic Settings) |
-| `soc_core/app.py` | Основной цикл: IMAP polling → enrichment → AI → Telegram |
-| `soc_core/agents.py` | CrewAI-агенты и задачи |
-| `soc_core/prompts.py` | Загрузка промптов из YAML с fallback |
-| `soc_core/prompts.yaml` | Конфиг промптов (редактируется без правок кода) |
-| `soc_core/tasks.py` | Rules-first enrichment + форматирование |
-| `soc_core/database.py` | SQLite: emails, events, dedup, assets, telegram_messages |
-| `soc_core/bot.py` | Telegram-бот: команды, callbacks, отправка |
+| `soc_core/tools.py` | Внешняя репутация (VirusTotal → + Shodan, AbuseIPDB) |
+| `soc_core/config.py` | Глобальные настройки из `.env` (`Settings`) + настройки организаций из `orgs.yaml` (`OrgSettings`) |
+| `soc_core/app.py` | Один процесс: IMAP polling всех организаций → enrichment → decision engine → Telegram-боты организаций |
+| `soc_core/tasks.py` | Rules-first enrichment + детерминированный decision engine + форматирование алерта |
+| `soc_core/database.py` | Одна SQLite: emails, events, dedup, assets, telegram_messages, asset_recipients (изоляция по `org`) |
+| `soc_core/bot.py` | Telegram-бот каждой организации: команды, callbacks, отправка в рамках своей org |
 | `soc_core/parser.py` | Парсинг HTML-писем Kaspersky (BeautifulSoup + regex) |
-| `env.example` | Шаблон конфигурации для новых инстансов |
+| `env.example` | Шаблон глобальных настроек сервиса; шаблон организаций — `orgs.example.yaml` |

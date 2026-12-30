@@ -9,6 +9,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message as TgMessage
 
+from soc_core.config import OrgSettings
 from soc_core.database import Database
 from soc_core.models import AssetType, DispatchMessage, RiskLevel
 
@@ -39,9 +40,9 @@ def _clamp(n: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, n))
 
 
-def _assets_list_text(*, total: int, page: int, pages: int) -> str:
+def _assets_list_text(*, org_label: str, total: int, page: int, pages: int) -> str:
     return (
-        "Assets manager\n"
+        f"Assets manager — {org_label}\n"
         f"Total: {total} | Page: {page + 1}/{pages}\n\n"
         "Tap a host to classify it as SERVER / WORKSTATION or delete it.\n"
         "UNCLASSIFIED hosts are shown first."
@@ -266,28 +267,22 @@ class BotRuntime:
     bot: Bot
     dp: Dispatcher
     router: Router
+    org: OrgSettings
 
 
-def build_bot(
-    db: Database,
-    token: str,
-    *,
-    allowed_user_ids: list[int] | None = None,
-    admin_user_ids: list[int] | None = None,
-    admin_chat_ids: list[int] | None = None,
-) -> BotRuntime:
-    bot = Bot(token=token)
+def build_bot(db: Database, org: OrgSettings) -> BotRuntime:
+    # org.id — строковый slug организации для изоляции данных в БД
+    org_id = org.id
+    bot = Bot(token=org.telegram_bot_token)
     router = Router()
     dp = Dispatcher()
     dp.include_router(router)
 
     # "Simple & safe" mode:
     # - users can always /start to see their user_id (onboarding)
-    # - only admins (TELEGRAM_ADMIN_USER_IDS) can manage /assets and view raw emails
-    # `allowed_user_ids` is kept for backward compatibility but is not used to block /start.
-    allowed_set = set(allowed_user_ids or [])
-    admin_set = set(admin_user_ids or []) or allowed_set
-    admin_chats = list(admin_chat_ids or [])
+    # - only admins (telegram_admin_user_ids) can manage /assets and view raw emails
+    # Пустой список админов не должен превращать allowed_user_ids в админов.
+    admin_set = set(org.telegram_admin_user_ids or [])
     # admin_user_id -> (asset_id, asset_page, min_risk, origin_chat_id, origin_message_id)
     bind_sessions: dict[int, tuple[int, int, str, int, int]] = {}
 
@@ -310,6 +305,7 @@ def build_bot(
         uid = m.from_user.id if m.from_user else None
         await m.answer(
             "SOCANA bot is running.\n\n"
+            f"Организация: {org.label} ({org.id})\n\n"
             f"Your Telegram ID:\nuser_id={uid}\nchat_id={m.chat.id}\n\n"
             "Commands:\n"
             "- /assets (admin: manage hosts)\n"
@@ -319,7 +315,7 @@ def build_bot(
     @router.message(Command("whoami"))
     async def whoami(m: TgMessage) -> None:
         uid = m.from_user.id if m.from_user else None
-        await m.answer(f"user_id={uid}\nchat_id={m.chat.id}")
+        await m.answer(f"user_id={uid}\nchat_id={m.chat.id}\nОрганизация: {org.label} ({org.id})")
 
     @router.message(Command("bind"))
     async def bind_owner(m: TgMessage) -> None:
@@ -330,7 +326,7 @@ def build_bot(
         text = (m.text or "").strip()
         parts = text.split()
         if len(parts) < 3:
-            await m.answer("Usage: /bind <HOSTNAME> <USER_ID> [INFO|MEDIUM|HIGH|CRITICAL]\nExample: /bind BELYKH-IU-PC 123456789 HIGH")
+            await m.answer("Usage: /bind <HOSTNAME> <USER_ID> [INFO|MEDIUM|HIGH|CRITICAL]\nExample: /bind HOST-PC 123456789 HIGH")
             return
         hostname = parts[1].strip()
         try:
@@ -340,16 +336,16 @@ def build_bot(
             return
         min_risk = (parts[3].strip().upper() if len(parts) >= 4 else "MEDIUM")
         try:
-            await db.ensure_asset(hostname)
+            await db.ensure_asset(org_id, hostname)
         except Exception:
             pass
-        asset = await db.get_asset_by_hostname(hostname)
+        asset = await db.get_asset_by_hostname(org_id, hostname)
         if not asset:
             await m.answer("Host not found.")
             return
         asset_id, hn, _t = asset
         # In private chat with the bot, chat_id == user_id (after /start). We store both.
-        await db.upsert_asset_recipient(asset_id=asset_id, chat_id=user_id, user_id=user_id, min_risk=min_risk, enabled=True)
+        await db.upsert_asset_recipient(org=org_id, asset_id=asset_id, chat_id=user_id, user_id=user_id, min_risk=min_risk, enabled=True)
         await m.answer(f"OK: bound host `{hn}` -> owner user_id={user_id} (min_risk={min_risk}).")
 
     # Capture only non-command text messages (so it won't swallow /assets, /unbind, etc.)
@@ -377,12 +373,13 @@ def build_bot(
             return
         owner_id = int(mm.group(1))
         asset_id, asset_page, min_risk, origin_chat_id, origin_message_id = bind_sessions.pop(uid)
-        asset = await db.get_asset_by_id(asset_id)
+        asset = await db.get_asset_by_id(org_id, asset_id)
         if not asset:
             await m.answer("Host not found (asset deleted?).")
             return
         _, hostname, t = asset
         await db.upsert_asset_recipient(
+            org=org_id,
             asset_id=asset_id,
             chat_id=owner_id,
             user_id=owner_id,
@@ -391,7 +388,7 @@ def build_bot(
         )
         # Update the assets card message (best-effort)
         try:
-            recs0 = await db.list_asset_recipients(asset_id=asset_id)
+            recs0 = await db.list_asset_recipients(org=org_id, asset_id=asset_id)
             recs = [(r[1], r[2], r[3], r[4]) for r in recs0]
             await bot.edit_message_text(
                 chat_id=origin_chat_id,
@@ -412,36 +409,22 @@ def build_bot(
         text = (m.text or "").strip()
         parts = text.split(maxsplit=1)
         if len(parts) < 2 or not parts[1].strip():
-            await m.answer("Usage: /unbind <HOSTNAME>\nExample: /unbind BELYKH-IU-PC")
+            await m.answer("Usage: /unbind <HOSTNAME>\nExample: /unbind HOST-PC")
             return
         hostname = parts[1].strip()
-        asset = await db.get_asset_by_hostname(hostname)
+        asset = await db.get_asset_by_hostname(org_id, hostname)
         if not asset:
             await m.answer("Host not found.")
             return
         asset_id, hn, _t = asset
-        n = await db.clear_asset_recipients(asset_id=asset_id)
+        n = await db.clear_asset_recipients(org=org_id, asset_id=asset_id)
         await m.answer(f"OK: cleared {n} owner(s) for host `{hn}`.")
-
-    @router.message(Command("add_asset"))
-    async def add_asset(m: TgMessage) -> None:
-        if not _is_admin(m.from_user.id if m.from_user else None):
-            await _deny_message(m)
-            return
-        await m.answer("This command is deprecated. Use /assets to classify hosts.")
-
-    @router.message(Command("remove_asset"))
-    async def remove_asset(m: TgMessage) -> None:
-        if not _is_admin(m.from_user.id if m.from_user else None):
-            await _deny_message(m)
-            return
-        await m.answer("This command is deprecated. Use /assets to delete hosts.")
 
     async def _send_assets_list(m: TgMessage, *, page: int = 0) -> None:
         if not _is_admin(m.from_user.id if m.from_user else None):
             await _deny_message(m)
             return
-        all_items = await db.list_assets_detailed()
+        all_items = await db.list_assets_detailed(org_id)
         total = len(all_items)
         if total == 0:
             await m.answer("No assets yet. They will be auto-added on first seen events.")
@@ -451,7 +434,7 @@ def build_bot(
         start = page * ASSET_PAGE_SIZE
         chunk = all_items[start : start + ASSET_PAGE_SIZE]
         await m.answer(
-            _assets_list_text(total=total, page=page, pages=pages),
+            _assets_list_text(org_label=org.label, total=total, page=page, pages=pages),
             reply_markup=_assets_list_kb(chunk, page=page, pages=pages),
         )
 
@@ -478,7 +461,7 @@ def build_bot(
         )
 
     async def _edit_assets_list(cb: CallbackQuery, *, page: int) -> None:
-        all_items = await db.list_assets_detailed()
+        all_items = await db.list_assets_detailed(org_id)
         total = len(all_items)
         pages = max(1, (total + ASSET_PAGE_SIZE - 1) // ASSET_PAGE_SIZE)
         page = _clamp(page, 0, pages - 1)
@@ -486,7 +469,7 @@ def build_bot(
         chunk = all_items[start : start + ASSET_PAGE_SIZE]
         if cb.message:
             await cb.message.edit_text(
-                _assets_list_text(total=total, page=page, pages=pages),
+                _assets_list_text(org_label=org.label, total=total, page=page, pages=pages),
                 reply_markup=_assets_list_kb(chunk, page=page, pages=pages),
             )
 
@@ -526,13 +509,13 @@ def build_bot(
         # asset:open:<id>:<page>
         asset_id = int(parts[2]) if len(parts) >= 3 else 0
         page = int(parts[3]) if len(parts) >= 4 else 0
-        item = await db.get_asset_by_id(asset_id)
+        item = await db.get_asset_by_id(org_id, asset_id)
         if not item:
             if cb.message:
                 await cb.message.edit_text("Not found", reply_markup=_assets_list_kb([], page=page, pages=1))
             return
         _, hostname, t = item
-        recs0 = await db.list_asset_recipients(asset_id=asset_id)
+        recs0 = await db.list_asset_recipients(org=org_id, asset_id=asset_id)
         recs = [(r[1], r[2], r[3], r[4]) for r in recs0]
         if cb.message:
             await cb.message.edit_text(
@@ -558,7 +541,7 @@ def build_bot(
         min_risk = (parts[4] if len(parts) >= 5 else "MEDIUM").strip().upper()
         if min_risk not in ("INFO", "MEDIUM", "HIGH", "CRITICAL"):
             min_risk = "MEDIUM"
-        asset = await db.get_asset_by_id(asset_id)
+        asset = await db.get_asset_by_id(org_id, asset_id)
         if not asset:
             await cb.message.edit_text("Not found")
             return
@@ -592,13 +575,13 @@ def build_bot(
             if cb.message:
                 await cb.message.answer("Type must be SERVER or WORKSTATION.")
             return
-        await db.set_asset_type_by_id(asset_id, t)
-        item = await db.get_asset_by_id(asset_id)
+        await db.set_asset_type_by_id(org_id, asset_id, t)
+        item = await db.get_asset_by_id(org_id, asset_id)
         if not item:
             await _edit_assets_list(cb, page=page)
             return
         _, hostname, t2 = item
-        recs0 = await db.list_asset_recipients(asset_id=asset_id)
+        recs0 = await db.list_asset_recipients(org=org_id, asset_id=asset_id)
         recs = [(r[1], r[2], r[3], r[4]) for r in recs0]
         if cb.message:
             await cb.message.edit_text(
@@ -618,8 +601,8 @@ def build_bot(
         parts = (cb.data or "").split(":")
         asset_id = int(parts[2]) if len(parts) >= 3 else 0
         page = int(parts[3]) if len(parts) >= 4 else 0
-        await db.clear_asset_recipients(asset_id=asset_id)
-        item = await db.get_asset_by_id(asset_id)
+        await db.clear_asset_recipients(org=org_id, asset_id=asset_id)
+        item = await db.get_asset_by_id(org_id, asset_id)
         if not item:
             await _edit_assets_list(cb, page=page)
             return
@@ -642,7 +625,7 @@ def build_bot(
         parts = (cb.data or "").split(":")
         asset_id = int(parts[2]) if len(parts) >= 3 else 0
         page = int(parts[3]) if len(parts) >= 4 else 0
-        item = await db.get_asset_by_id(asset_id)
+        item = await db.get_asset_by_id(org_id, asset_id)
         if not item:
             await _edit_assets_list(cb, page=page)
             return
@@ -665,7 +648,7 @@ def build_bot(
         parts = (cb.data or "").split(":")
         asset_id = int(parts[2]) if len(parts) >= 3 else 0
         page = int(parts[3]) if len(parts) >= 4 else 0
-        await db.delete_asset_by_id(asset_id)
+        await db.delete_asset_by_id(org_id, asset_id)
         await _edit_assets_list(cb, page=page)
 
     @router.callback_query(F.data.startswith(f"{ASSET_CB_PREFIX}hist:"))
@@ -683,7 +666,7 @@ def build_bot(
         asset_page = int(parts[3]) if len(parts) >= 4 else 0
         hist_page = int(parts[4]) if len(parts) >= 5 else 0
 
-        asset = await db.get_asset_by_id(asset_id)
+        asset = await db.get_asset_by_id(org_id, asset_id)
         if not asset:
             if cb.message:
                 await cb.message.edit_text("Not found")
@@ -691,10 +674,11 @@ def build_bot(
         _, hostname, _t = asset
 
         since = datetime.now(tz=UTC) - timedelta(days=8)
-        total = await db.count_telegram_history_for_device(device=hostname, since_utc=since)
+        total = await db.count_telegram_history_for_device(org=org_id, device=hostname, since_utc=since)
         pages = max(1, (total + ASSET_HISTORY_PAGE_SIZE - 1) // ASSET_HISTORY_PAGE_SIZE)
         hist_page = _clamp(hist_page, 0, pages - 1)
         rows = await db.list_telegram_history_for_device(
+            org=org_id,
             device=hostname,
             since_utc=since,
             limit=ASSET_HISTORY_PAGE_SIZE,
@@ -724,7 +708,7 @@ def build_bot(
         hist_page = int(parts[4]) if len(parts) >= 5 else 0
         tg_msg_id = int(parts[5]) if len(parts) >= 6 else 0
 
-        res = await db.get_telegram_message_text(tg_msg_id)
+        res = await db.get_telegram_message_text(org_id, tg_msg_id)
         if not res:
             if cb.message:
                 await cb.message.edit_text("Not found", reply_markup=_history_view_kb(asset_id=asset_id, asset_page=asset_page, hist_page=hist_page))
@@ -764,7 +748,7 @@ def build_bot(
             if cb.message:
                 await cb.message.answer("Bad callback")
             return
-        raw = await db.get_email_raw_text(email_id)
+        raw = await db.get_email_raw_text(org_id, email_id)
         if not raw:
             if cb.message:
                 await cb.message.answer("Not found")
@@ -779,7 +763,7 @@ def build_bot(
 
     # claim callbacks removed (manual admin binding flow)
 
-    return BotRuntime(bot=bot, dp=dp, router=router)
+    return BotRuntime(bot=bot, dp=dp, router=router, org=org)
 
 
 async def send_dispatch(

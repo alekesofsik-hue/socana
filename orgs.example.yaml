@@ -1,0 +1,31 @@
+# Шаблон orgs.yaml. Скопируй в orgs.yaml и заполни реальные значения.
+#   cp orgs.example.yaml orgs.yaml
+#
+# id — постоянный ключ организации в БД (менять после запуска нельзя).
+# name — метка в алертах/логах, можно менять свободно.
+
+organizations:
+  - id: demo
+    name: DEMO
+    enabled: true
+
+    imap_host: imap.timeweb.ru
+    imap_port: 993
+    imap_username: kes@example.ru
+    imap_password: 'пароль-в-одинарных-кавычках'
+    imap_from_filter: cloud_noreply@kaspersky.com
+    imap_mailbox: INBOX
+    imap_mark_seen: true
+    imap_poll_interval_seconds: 60
+
+    telegram_bot_token: '123456:AA...токен-бота-этой-организации'
+    # Куда всегда слать алерты (чат/группа). Пусто = только писать в БД.
+    telegram_chat_id: 123456789
+    # Админы организации (user_id): /assets, привязка владельцев, "Подробности".
+    telegram_admin_user_ids: [123456789]
+    telegram_admin_chat_ids: []
+    telegram_allowed_user_ids: []
+
+  # - id: second
+  #   name: SECOND
+  #   ...
